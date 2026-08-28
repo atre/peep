@@ -24,6 +24,7 @@ Fleet OPSEC scanner: fingerprint detection, grey-red classification, cross-site 
 - Deps are allowed when they earn their keep (pin them; prefer small, well-known packages) — zero-dep was never a hard rule, just today's state (see Stack)
 - Scanner results must match types in src/types.ts
 - Phase 1 scanners run parallel; phase 2 needs html output; phase 3 needs headers
+- Fleet contract + cross-tool backlog: `~/git/hub/TOOLS.md` — read it before any release/push work (naming + repo-hygiene rules)
 
 ## Session Types
 - Scanner dev: `src/scanners/` + `src/types.ts`
