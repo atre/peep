@@ -54,9 +54,9 @@ test('oneClickDnssecProvider returns null for non-one-click providers', () => {
 });
 
 test('parsePagesFlag distinguishes a count from explicit routes', () => {
-  assert.deepEqual(parsePagesFlag({ pages: '5' }), { pages: 5, pageRoutes: [] });
-  assert.deepEqual(parsePagesFlag({ pages: '/de, /fr ,' }), { pages: 0, pageRoutes: ['/de', '/fr'] });
-  assert.deepEqual(parsePagesFlag({}), { pages: 0, pageRoutes: [] });
+  assert.deepEqual(parsePagesFlag({ pages: '5' }), { pages: 5, pageRoutes: [], allPages: false, pagesLimit: 100 });
+  assert.deepEqual(parsePagesFlag({ pages: '/de, /fr ,' }), { pages: 0, pageRoutes: ['/de', '/fr'], allPages: false, pagesLimit: 100 });
+  assert.deepEqual(parsePagesFlag({}), { pages: 0, pageRoutes: [], allPages: false, pagesLimit: 100 });
 });
 
 const BASE_SCANNING: ScanningConfig = {

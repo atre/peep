@@ -19,7 +19,7 @@ export async function cmdScan(
   const skipWhois = flags['skip-whois'] === true;
   const skipAssets = flags['skip-assets'] === true;
   const scanConfig = resolveScanningConfig(flags, config.scanning);
-  const { pages, pageRoutes } = parsePagesFlag(flags);
+  const { pages, pageRoutes, allPages, pagesLimit } = parsePagesFlag(flags);
   const verbose = flags.verbose === true;
   const brief = flags.brief === true;
   const quiet = flags.quiet === true || brief; // --brief implies -q: no "Scanning... done" progress line
@@ -40,6 +40,8 @@ export async function cmdScan(
       only,
       pages,
       pageRoutes,
+      allPages,
+      pagesLimit,
     });
 
     results.push(result);

@@ -32,7 +32,7 @@ export async function cmdReport(
   // Honor scan-style flags so the audit sees the same signals a standalone scan
   // would — notably --pages, which populates html.formEndpoints and drives the
   // exact shared-endpoint correlation findings.
-  const { pages, pageRoutes } = parsePagesFlag(flags);
+  const { pages, pageRoutes, allPages, pagesLimit } = parsePagesFlag(flags);
   const skipWhois = flags['skip-whois'] === true;
   const skipAssets = flags['skip-assets'] === true;
   const only = flags.only ? String(flags.only).split(',') : effectiveConfig.scanning.only;
@@ -49,6 +49,8 @@ export async function cmdReport(
         only,
         pages,
         pageRoutes,
+        allPages,
+        pagesLimit,
       });
       completed++;
       const pct = Math.round((completed / effectiveDomains.length) * 100);

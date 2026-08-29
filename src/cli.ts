@@ -159,6 +159,9 @@ FLAGS
                           Routes: comma-separated paths (e.g. /de,/fr) get a per-page
                           SEO/hreflang audit — use for i18n routes a homepage scan misses.
                           On check: each route must answer 2xx and not be noindex.
+  --pages all             Every HTML page the sitemap lists (index followed one level),
+                          audited like explicit routes; capped at 100.
+  --pages-limit <n>       Raise the --pages all cap (default 100).
   -v                     Verbose output (show scanner timing, raw data,
                           hash values in correlation findings, and — on
                           fleet — full per-domain deploy-gate failures below

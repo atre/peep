@@ -12,7 +12,8 @@ import { scanSecurity, annotateHostDefaults } from './security.js';
 import { scanSeo } from './seo.js';
 import { scanTech } from './tech.js';
 import type { ScanResult, ScanningConfig, RobotsResult, PageAudit, HreflangAlternate, AnalyticsResult } from '../types.js';
-import { collectExposedIdentifiers, EXPLICIT_HTTP_TARGET_SKIP_REASON } from '../utils.js';
+import { collectExposedIdentifiers, EXPLICIT_HTTP_TARGET_SKIP_REASON, origin, DEFAULT_PAGES_LIMIT } from '../utils.js';
+import { mapConcurrent } from '../concurrency.js';
 import { toFindings } from '../findings.js';
 
 export interface ScanOptions {
@@ -25,6 +26,10 @@ export interface ScanOptions {
   pages?: number;
   /** Explicit routes (e.g. ["/de", "/fr"]) to audit for SEO/hreflang per page. */
   pageRoutes?: string[];
+  /** `--pages all`: audit every HTML page the sitemap lists (index → children), as pageRoutes. */
+  allPages?: boolean;
+  /** Cap for allPages routes; default DEFAULT_PAGES_LIMIT. */
+  pagesLimit?: number;
 }
 
 export const KNOWN_SCANNERS = ['dns', 'http', 'tls', 'whois', 'html', 'analytics', 'assets', 'robots', 'content', 'security', 'tech'] as const;
@@ -271,10 +276,26 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   // Per-page audit: explicit routes (e.g. /de) get a full SEO/hreflang pass that a
   // single homepage scan can't reach — the i18n gap. Form endpoints found here are
   // also merged into correlation, same as the sitemap crawl above.
-  if (opts.pageRoutes?.length) {
+  // --pages all: every HTML page the sitemap lists, audited exactly like explicit
+  // routes. No sitemap (or robots scanner not run) → root-only, recorded in errors.
+  let pageRoutes = opts.pageRoutes ?? [];
+  if (opts.allPages) {
+    if (!result.robots) {
+      result.errors.push({ scanner: 'pages', error: '--pages all needs the robots scanner for sitemap discovery — include robots in --only' });
+    } else {
+      const sitemapUrl = result.robots.sitemapUrls[0];
+      const limit = opts.pagesLimit ?? DEFAULT_PAGES_LIMIT;
+      const urls = sitemapUrl ? await collectSitemapPageUrls(sitemapUrl, domain, limit, opts.config) : [];
+      if (urls.length === 0) {
+        result.errors.push({ scanner: 'pages', error: `--pages all: no sitemap pages found at ${sitemapUrl ?? `${origin(domain, opts.config.scheme)}/sitemap.xml`} — audited / only` });
+      }
+      pageRoutes = [...new Set([...pageRoutes, ...sitemapUrlsToRoutes(urls, domain)])];
+    }
+  }
+  if (pageRoutes.length) {
     try {
       const siteHreflang = [...new Set((htmlBody ? extractHreflang(htmlBody) : []).map((h) => h.lang))];
-      const { audits, analytics: pageAnalytics } = await auditPages(domain, opts.pageRoutes, result.robots, opts.config, result.analytics != null, siteHreflang);
+      const { audits, analytics: pageAnalytics } = await auditPages(domain, pageRoutes, result.robots, opts.config, result.analytics != null, siteHreflang);
       result.pageAudits = audits;
       if (result.analytics) for (const a of pageAnalytics) mergeAnalytics(result.analytics, a);
       if (result.html) {
@@ -322,6 +343,8 @@ export function extractHreflang(html: string): HreflangAlternate[] {
   return out;
 }
 
+const PAGE_AUDIT_CONCURRENCY = 8;
+
 /** Fetch and audit each explicit route for SEO/hreflang signals. */
 async function auditPages(
   domain: string,
@@ -332,7 +355,7 @@ async function auditPages(
   siteHreflang: string[] = [],
 ): Promise<{ audits: PageAudit[]; analytics: AnalyticsResult[] }> {
   const analytics: AnalyticsResult[] = [];
-  const audits = await Promise.all(routes.map(async (route) => {
+  const audits = await mapConcurrent(routes, PAGE_AUDIT_CONCURRENCY, async (route) => {
     const url = resolvePageUrl(domain, route, config.scheme);
     const audit: PageAudit = {
       route, url, statusCode: null, ok: false, title: null, htmlLang: null,
@@ -379,8 +402,30 @@ async function auditPages(
       // Individual route fetch failed — return the shell with ok=false.
     }
     return audit;
-  }));
+  });
   return { audits, analytics };
+}
+
+/** Sitemap page URLs → `--pages` routes: same-host entries collapse to `pathname + search`
+ *  (what the audit prints as the route), other hosts stay absolute (`resolvePageUrl` takes
+ *  full URLs), unparseable entries are skipped, duplicates dropped, order kept. */
+export function sitemapUrlsToRoutes(urls: string[], domain: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of urls) {
+    let route: string;
+    try {
+      const u = new URL(raw);
+      route = u.hostname === domain ? `${u.pathname || '/'}${u.search}` : raw;
+    } catch {
+      continue;
+    }
+    if (!seen.has(route)) {
+      seen.add(route);
+      out.push(route);
+    }
+  }
+  return out;
 }
 
 /** Most child sitemaps to follow from a <sitemapindex> before giving up. */

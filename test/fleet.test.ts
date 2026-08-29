@@ -177,3 +177,18 @@ test('classifyCheckFailure: unrecognized failure text still rolls up, falling ba
   assert.equal(route, null);
   assert.equal(name, 'Some future check format not parsed yet');
 });
+
+// Regression lock (2026-08-30): the rollup key joins route and check name with
+// a NUL separator, so a route-scoped failure can never collide with an
+// unrecognized site-level failure whose full text happens to read `<route> <name>`.
+// With a plain space separator both would key as "/a Title" and merge.
+test('rollupCheckFailures: a route-scoped check and a same-looking raw failure never share a key', () => {
+  const fleet: FleetCheckResult[] = [
+    { domain: 'a.com', passed: false, notes: [], failures: ['SEO check "Title" not passing on /a — "x" (1 chars — too short, aim for 30-60)'] },
+    { domain: 'b.com', passed: false, notes: [], failures: ['/a Title'] },
+  ];
+  const rollup = rollupCheckFailures(fleet);
+  assert.equal(rollup.length, 2);
+  assert.ok(rollup.some((e) => e.route === '/a' && e.name === 'Title'));
+  assert.ok(rollup.some((e) => e.route === null && e.name === '/a Title'));
+});

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Ergonomics
+- **`--pages all`** audits every HTML page the sitemap lists (sitemap index followed one level, first 5 child sitemaps), capped at 100 routes — `--pages-limit <n>` raises the cap. Works on `scan`, `check` (every route becomes a gate), `report`, `fleet`/`correlate`. No sitemap → root-only scan plus a `pages` entry in `errors[]` saying so. Per-page audits now run 8 at a time instead of all at once.
+
+### Wrong or misleading output fixed
+- **Fleet rollup key** joins route and check name with a NUL separator written as the `\0` escape (the source previously held a raw NUL byte, which made `fleet.ts` diff as binary), so an unrecognized failure reading `<route> <name>` can never merge with a real route-scoped check.
+
 ## 0.4.0 — 2026-08-18
 
 Fleet review response (hub TOOLS.md Round 4, 2026-08-17) plus a memory sanity-check fix (2026-08-18): correlation completeness, fleet-wide rollups, route-aware SEO scoring, and local-target scan hygiene.

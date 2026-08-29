@@ -264,7 +264,7 @@ export async function cmdCheck(
     }
   }
   const skipWhois = !(only?.includes('whois') ?? false);
-  const { pageRoutes } = parsePagesFlag(flags);
+  const { pageRoutes, allPages, pagesLimit } = parsePagesFlag(flags);
 
   const brief = flags.brief === true; // implies -q: no "Checking... done" progress line
   if (format === 'text' && !brief) {
@@ -278,6 +278,8 @@ export async function cmdCheck(
     skipAssets: true,
     only,
     pageRoutes,
+    allPages,
+    pagesLimit,
   });
 
   if (format === 'text' && !brief) {

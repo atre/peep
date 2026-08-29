@@ -127,17 +127,24 @@ export function resolveScanningConfig(
   return { ...scanning, hashContent };
 }
 
+/** Default cap on routes for `--pages all` (raise with `--pages-limit <n>`). */
+export const DEFAULT_PAGES_LIMIT = 100;
+
 /**
  * Parse the `--pages` flag, which accepts either a count (`--pages 5` → top N
  * sitemap pages, merged form endpoints only) or an explicit comma-separated route
  * list (`--pages /de,/fr/contact` → per-page SEO/hreflang audit of those paths).
  * A bare number is a count; anything else is treated as routes.
+ * `--pages all` walks the sitemap (see `scanDomain`) and audits every page, capped by `--pages-limit`.
  */
-export function parsePagesFlag(flags: Record<string, string | boolean>): { pages: number; pageRoutes: string[] } {
+export function parsePagesFlag(flags: Record<string, string | boolean>): { pages: number; pageRoutes: string[]; allPages: boolean; pagesLimit: number } {
+  const rawLimit = typeof flags['pages-limit'] === 'string' ? parseInt(flags['pages-limit'], 10) : NaN;
+  const pagesLimit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : DEFAULT_PAGES_LIMIT;
   const raw = typeof flags.pages === 'string' ? flags.pages.trim() : '';
-  if (/^\d+$/.test(raw)) return { pages: parseInt(raw, 10), pageRoutes: [] };
+  if (raw === 'all') return { pages: 0, pageRoutes: [], allPages: true, pagesLimit };
+  if (/^\d+$/.test(raw)) return { pages: parseInt(raw, 10), pageRoutes: [], allPages: false, pagesLimit };
   const pageRoutes = raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
-  return { pages: 0, pageRoutes };
+  return { pages: 0, pageRoutes, allPages: false, pagesLimit };
 }
 
 /**
