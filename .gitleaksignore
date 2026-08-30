@@ -1,0 +1,2 @@
+# Test fixture: synthetic Cloudflare beacon token that peep's own analytics scanner must detect (not a secret)
+e1c8d9507d2269768f34a5df7682e731811d9453:test/analytics.test.ts:generic-api-key:75

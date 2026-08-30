@@ -6,3 +6,7 @@ gates:
     run: npm test
   - name: build
     run: npm run build
+  - name: secrets
+    run: gitleaks git . --no-banner --redact
+    paths: ['**']
+    requires: [gitleaks]
