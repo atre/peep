@@ -15,6 +15,12 @@ export interface DnsResult {
   spf?: SpfRecord | null;
   /** Parsed `_dmarc.<domain>` TXT (null = no DMARC published). */
   dmarc?: DmarcRecord | null;
+  /** Organizational-domain DMARC consulted when `_dmarc.<host>` is absent and
+   *  the host is a subdomain (RFC 7489 §6.6.3 — receivers apply the org
+   *  domain's `sp=`, default `p=`). Object = found, `null` = looked up and
+   *  absent, key missing = host is the org domain itself / own record present /
+   *  JSON written before this field existed. */
+  dmarcOrg?: { domain: string; record: DmarcRecord } | null;
   /** CAA records as `tag value` strings, e.g. `issue letsencrypt.org`. */
   caa?: string[];
   /** DKIM TXT records found at common selectors (`google._domainkey.<domain>`
@@ -64,6 +70,10 @@ export interface HttpResult {
   /** Accept-Language header actually sent, or null when none was sent (the
    *  default — matches Googlebot, avoids skewing locale-default sites). */
   acceptLanguage: string | null;
+  /** Set when the final fetched document is an authentication challenge (e.g.
+   *  a host fully behind Cloudflare Access lands on the IdP login page) —
+   *  HTML-derived checks then describe that page, not the target site. */
+  authGate?: { provider: string; detail: string };
 }
 
 export interface TlsResult {
@@ -194,7 +204,15 @@ export interface SecurityTxtSummary {
 }
 
 export interface ContentSignal {
-  type: 'keyword' | 'affiliate' | 'ad_network' | 'meta_rating' | 'rta_label' | 'link' | 'image_alt' | 'domain_name';
+  type:
+    | 'keyword'
+    | 'affiliate'
+    | 'ad_network'
+    | 'meta_rating'
+    | 'rta_label'
+    | 'link'
+    | 'image_alt'
+    | 'domain_name';
   value: string;
   severity: 'critical' | 'high' | 'medium' | 'low';
   location: string;
@@ -458,7 +476,16 @@ export interface ScanningConfig {
 // ── Diff ──
 
 export interface DiffEntry {
-  type: 'new_finding' | 'resolved_finding' | 'new_domain' | 'removed_domain' | 'analytics_change' | 'noindex_change' | 'adult_score_change' | 'score_change' | 'page_change';
+  type:
+    | 'new_finding'
+    | 'resolved_finding'
+    | 'new_domain'
+    | 'removed_domain'
+    | 'analytics_change'
+    | 'noindex_change'
+    | 'adult_score_change'
+    | 'score_change'
+    | 'page_change';
   domain?: string;
   detail: string;
   severity?: Severity;

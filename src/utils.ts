@@ -245,7 +245,8 @@ export function isExplicitHttpTarget(result: Pick<ScanResult, 'url'>): boolean {
 
 export interface EmailAuthCheck {
   name: 'SPF' | 'DMARC' | 'DKIM';
-  rating: 'good' | 'warning' | 'missing' | 'bad';
+  /** `info` = evaluated and acceptable via inheritance (subdomain covered by the org domain's DMARC) — never a finding, never fails `--require-email-auth`. */
+  rating: 'good' | 'info' | 'warning' | 'missing' | 'bad';
   /** One-line human summary, e.g. `-all · include: _spf.google.com`. */
   value: string;
   detail: string;
@@ -268,9 +269,22 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
   if (explicitHttpTarget) return [];
   const out: EmailAuthCheck[] = [];
 
+  // Policy a receiver applies to mail from this host when the host publishes no
+  // _dmarc record of its own: the organizational domain's sp= (default p=).
+  const inherited =
+    !dns.dmarc && dns.dmarcOrg
+      ? { domain: dns.dmarcOrg.domain, policy: dns.dmarcOrg.record.subdomainPolicy ?? dns.dmarcOrg.record.policy }
+      : null;
+  const inheritedEnforced = inherited !== null && (inherited.policy === 'reject' || inherited.policy === 'quarantine');
+  const inheritedVerb = inherited?.policy === 'reject' ? 'rejected' : 'quarantined';
+
   const spf = dns.spf;
   if (!spf) {
-    out.push({ name: 'SPF', rating: 'missing', value: 'none', detail: 'No SPF record — any server can send mail as this domain (publish `v=spf1 -all` if the domain never sends)' });
+    if (dns.mx.length === 0 && inheritedEnforced) {
+      out.push({ name: 'SPF', rating: 'info', value: 'none', detail: `no MX; covered by ${inherited!.domain} DMARC sp=${inherited!.policy} — this host sends no mail and spoofed mail is ${inheritedVerb} by the organizational policy` });
+    } else {
+      out.push({ name: 'SPF', rating: 'missing', value: 'none', detail: 'No SPF record — any server can send mail as this domain (publish `v=spf1 -all` if the domain never sends)' });
+    }
   } else {
     const parts: string[] = [];
     if (spf.includes.length) parts.push(`include: ${spf.includes.join(', ')}`);
@@ -286,7 +300,14 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
   const dkim = dns.dkim ?? [];
   const dmarc = dns.dmarc;
   if (!dmarc) {
-    out.push({ name: 'DMARC', rating: 'missing', value: 'none', detail: 'No _dmarc record — SPF/DKIM failures are not enforced, spoofed mail is still delivered' });
+    if (inherited) {
+      const value = `inherited from ${inherited.domain} sp=${inherited.policy ?? '?'}`;
+      if (inheritedEnforced) out.push({ name: 'DMARC', rating: 'info', value, detail: `no _dmarc record on this host — ${inherited.domain} sp=${inherited.policy} applies (RFC 7489 §6.6.3), spoofed mail is ${inheritedVerb}` });
+      else if (inherited.policy === 'none') out.push({ name: 'DMARC', rating: 'warning', value, detail: `no _dmarc record on this host — ${inherited.domain} sp=none applies: monitoring only, spoofed mail is still delivered` });
+      else out.push({ name: 'DMARC', rating: 'bad', value, detail: `no _dmarc record on this host — ${inherited.domain} record applies but its policy is ${inherited.policy ? `"${inherited.policy}"` : 'missing'} — malformed` });
+    } else {
+      out.push({ name: 'DMARC', rating: 'missing', value: 'none', detail: 'No _dmarc record — SPF/DKIM failures are not enforced, spoofed mail is still delivered' });
+    }
   } else {
     const parts = [`p=${dmarc.policy ?? '?'}`];
     if (dmarc.subdomainPolicy) parts.push(`sp=${dmarc.subdomainPolicy}`);

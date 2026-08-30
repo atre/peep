@@ -1,7 +1,31 @@
 import { scanDomain, validateScannerNames, SELECTABLE_SCANNERS } from '../scanners/index.js';
 import { analyticsVendors } from '../scanners/analytics.js';
-import type { PeepConfig, ScanResult, OutputFormat, RobotsTxtSummary, SecurityTxtSummary, SeoResult, PageAudit } from '../types.js';
-import { c, formatDuration, severityColor, getCluster, writeOutputFile, scoreColor, resolveScanningConfig, parsePagesFlag, oneClickDnssecProvider, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, isExplicitHttpTarget, EXPLICIT_HTTP_TARGET_SKIP_REASON } from '../utils.js';
+import type {
+  PeepConfig,
+  ScanResult,
+  OutputFormat,
+  RobotsTxtSummary,
+  SecurityTxtSummary,
+  SeoResult,
+  PageAudit,
+} from '../types.js';
+import {
+  c,
+  formatDuration,
+  severityColor,
+  getCluster,
+  writeOutputFile,
+  scoreColor,
+  resolveScanningConfig,
+  parsePagesFlag,
+  oneClickDnssecProvider,
+  isAdultCluster,
+  describeHttpStatus,
+  isErrorStatus,
+  emailAuthChecks,
+  isExplicitHttpTarget,
+  EXPLICIT_HTTP_TARGET_SKIP_REASON,
+} from '../utils.js';
 
 export async function cmdScan(
   domains: string[],
@@ -13,7 +37,9 @@ export async function cmdScan(
   if (only) {
     const unknown = validateScannerNames(only);
     if (unknown.length > 0) {
-      console.error(`Warning: unknown scanner(s) in --only: ${unknown.join(', ')}. Known: ${SELECTABLE_SCANNERS.join(', ')}`);
+      console.error(
+        `Warning: unknown scanner(s) in --only: ${unknown.join(', ')}. Known: ${SELECTABLE_SCANNERS.join(', ')}`,
+      );
     }
   }
   const skipWhois = flags['skip-whois'] === true;
@@ -50,8 +76,13 @@ export async function cmdScan(
       const errCount = result.errors.length;
       const errStr = errCount > 0 ? ` ${c('yellow', `(${errCount} errors)`)}` : '';
       const noindexStr = result.isNoindex ? ` ${c('yellow', '[NOINDEX]')}` : '';
-      const downStr = isErrorStatus(result.http?.statusCode) ? ` ${c('red', `[HTTP ${result.http!.statusCode}]`)}` : '';
-      console.log(` done in ${formatDuration(result.duration)}${errStr}${noindexStr}${downStr}`);
+      const gateStr = result.http?.authGate ? ` ${c('yellow', '[AUTH-GATED]')}` : '';
+      const downStr = isErrorStatus(result.http?.statusCode)
+        ? ` ${c('red', `[HTTP ${result.http!.statusCode}]`)}`
+        : '';
+      console.log(
+        ` done in ${formatDuration(result.duration)}${errStr}${noindexStr}${gateStr}${downStr}`,
+      );
       printScanResult(result, config, verbose, only, skipWhois);
     } else if (format === 'text' && brief) {
       printScanResult(result, config, verbose, only, skipWhois, true);
@@ -111,7 +142,11 @@ export function seoHeadline(seo: SeoResult | null): string {
  *  distinct from a real lookup failure reading as "unavailable (...)". */
 export function whoisStatusLine(result: ScanResult, only?: string[]): string | null {
   if (only && !only.includes('whois')) return null;
-  if (result.whois && (result.whois.registrar || result.whois.createdDate || result.whois.expiryDate)) return null;
+  if (
+    result.whois &&
+    (result.whois.registrar || result.whois.createdDate || result.whois.expiryDate)
+  )
+    return null;
   const reason = result.errors.find((e) => e.scanner === 'whois')?.error ?? 'no data found';
   if (reason === EXPLICIT_HTTP_TARGET_SKIP_REASON) return `WHOIS: ${reason}`;
   return `WHOIS: unavailable (${reason})`;
@@ -133,6 +168,7 @@ export function tlsStatusLine(result: ScanResult, only?: string[]): string | nul
 export function briefLines(r: ScanResult): string[] {
   const flags: string[] = [];
   if (r.isNoindex) flags.push('[NOINDEX]');
+  if (r.http?.authGate) flags.push('[AUTH-GATED]');
   if (isErrorStatus(r.http?.statusCode)) flags.push(`[HTTP ${r.http!.statusCode}]`);
   const headerParts = [r.domain];
   if (r.seo?.score != null) headerParts.push(`SEO ${r.seo.score}`);
@@ -141,10 +177,16 @@ export function briefLines(r: ScanResult): string[] {
 
   const isRed = (rating: string) => rating === 'missing' || rating === 'bad';
   const details: string[] = [];
-  for (const check of r.seo?.checks ?? []) {
+  // Auth-gated: SEO/security checks graded the IdP login page, not the site —
+  // one line saying so replaces those artifact details. Email auth (DNS) stays.
+  const gate = r.http?.authGate;
+  if (gate) {
+    details.push(`  - target requires authentication (${gate.provider}) — ${gate.detail}`);
+  }
+  for (const check of gate ? [] : (r.seo?.checks ?? [])) {
     if (isRed(check.rating)) details.push(`  - ${check.name}: ${check.detail}`);
   }
-  for (const h of r.security?.headers ?? []) {
+  for (const h of gate ? [] : (r.security?.headers ?? [])) {
     if (isRed(h.rating)) details.push(`  - ${h.name}: ${h.detail}`);
   }
   for (const ch of emailAuthChecks(r.dns, isExplicitHttpTarget(r)) ?? []) {
@@ -163,7 +205,14 @@ export function briefLines(r: ScanResult): string[] {
   return [header, ...details];
 }
 
-function printScanResult(result: ScanResult, config: PeepConfig, verbose = false, only?: string[], skipWhois = false, brief = false): void {
+function printScanResult(
+  result: ScanResult,
+  config: PeepConfig,
+  verbose = false,
+  only?: string[],
+  skipWhois = false,
+  brief = false,
+): void {
   if (brief) {
     for (const line of briefLines(result)) console.log(line);
     return;
@@ -181,7 +230,21 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
 
   // Noindex status (prominent)
   if (result.isNoindex) {
-    console.log(c('yellow', '  ⚠ NOINDEX — site is not indexable by search engines (placeholder/staging)'));
+    console.log(
+      c('yellow', '  ⚠ NOINDEX — site is not indexable by search engines (placeholder/staging)'),
+    );
+  }
+
+  // Auth gate (prominent) — the fetched document is the IdP challenge page,
+  // so every HTML-derived section below describes THAT page, not the site.
+  if (result.http?.authGate) {
+    const g = result.http.authGate;
+    console.log(
+      c(
+        'yellow',
+        `  ⚠ AUTH-GATED (${g.provider}) — ${g.detail}; HTML/security/SEO sections describe the login page, not the site`,
+      ),
+    );
   }
 
   // DNS
@@ -189,7 +252,10 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
     console.log(c('bold', '  DNS'));
     if (result.dns.a.length) console.log(`    A:  ${result.dns.a.join(', ')}`);
     if (result.dns.aaaa.length) console.log(`    AAAA: ${result.dns.aaaa.join(', ')}`);
-    if (result.dns.mx.length) console.log(`    MX: ${result.dns.mx.map((m) => `${m.exchange} (${m.priority})`).join(', ')}`);
+    if (result.dns.mx.length)
+      console.log(
+        `    MX: ${result.dns.mx.map((m) => `${m.exchange} (${m.priority})`).join(', ')}`,
+      );
     if (result.dns.ns.length) console.log(`    NS: ${result.dns.ns.join(', ')}`);
     if (result.dns.txt.length) console.log(`    TXT: ${result.dns.txt.join(', ')}`);
     if (result.dns.cname.length) console.log(`    CNAME: ${result.dns.cname.join(', ')}`);
@@ -197,8 +263,15 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
     const email = emailAuthChecks(result.dns, isExplicitHttpTarget(result));
     if (email) {
       for (const e of email) {
-        const icon = e.rating === 'good' ? c('green', '+') : e.rating === 'missing' || e.rating === 'bad' ? c('red', '-') : c('yellow', '~');
-        const detail = e.rating === 'good' ? c('dim', e.detail) : c('yellow', e.detail);
+        const icon =
+          e.rating === 'good'
+            ? c('green', '+')
+            : e.rating === 'info'
+              ? c('dim', 'i')
+              : e.rating === 'missing' || e.rating === 'bad'
+                ? c('red', '-')
+                : c('yellow', '~');
+        const detail = e.rating === 'good' || e.rating === 'info' ? c('dim', e.detail) : c('yellow', e.detail);
         console.log(`    ${icon} ${e.name}: ${e.value} ${c('dim', '—')} ${detail}`);
       }
     }
@@ -230,7 +303,9 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
     console.log(`    Issuer: ${result.tls.issuer}`);
     console.log(`    Protocol: ${result.tls.protocol}`);
     console.log(`    Cipher: ${result.tls.cipher}`);
-    console.log(`    SAN: ${result.tls.san.slice(0, 5).join(', ')}${result.tls.san.length > 5 ? ` (+${result.tls.san.length - 5} more)` : ''}`);
+    console.log(
+      `    SAN: ${result.tls.san.slice(0, 5).join(', ')}${result.tls.san.length > 5 ? ` (+${result.tls.san.length - 5} more)` : ''}`,
+    );
     console.log(`    Fingerprint: ${result.tls.fingerprint}`);
     if (result.tls.daysUntilExpiry !== null) {
       const days = result.tls.daysUntilExpiry;
@@ -252,16 +327,20 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
     if (result.whois.registrar) console.log(`    Registrar: ${result.whois.registrar}`);
     if (result.whois.createdDate) console.log(`    Created: ${result.whois.createdDate}`);
     if (result.whois.expiryDate) console.log(`    Expires: ${result.whois.expiryDate}`);
-    if (result.whois.nameservers.length) console.log(`    NS: ${result.whois.nameservers.join(', ')}`);
+    if (result.whois.nameservers.length)
+      console.log(`    NS: ${result.whois.nameservers.join(', ')}`);
     if (result.whois.registrantOrg) console.log(`    Organization: ${result.whois.registrantOrg}`);
-    if (result.whois.registrantCountry) console.log(`    Country: ${result.whois.registrantCountry}`);
+    if (result.whois.registrantCountry)
+      console.log(`    Country: ${result.whois.registrantCountry}`);
     if (result.whois.dnssec) {
       const unsigned = /unsigned/i.test(result.whois.dnssec);
       const provider = unsigned
         ? oneClickDnssecProvider([...result.whois.nameservers, ...(result.dns?.ns ?? [])])
         : null;
       if (provider) {
-        console.log(`    ${c('yellow', `⚠ DNSSEC: ${result.whois.dnssec} — ${provider} supports one-click DNSSEC; enabling it blocks DNS spoofing / cache poisoning`)}`);
+        console.log(
+          `    ${c('yellow', `⚠ DNSSEC: ${result.whois.dnssec} — ${provider} supports one-click DNSSEC; enabling it blocks DNS spoofing / cache poisoning`)}`,
+        );
       } else {
         console.log(`    DNSSEC: ${result.whois.dnssec}`);
       }
@@ -275,7 +354,10 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
   if (result.html) {
     console.log(c('bold', '  HTML'));
     if (result.html.title) console.log(`    Title: ${result.html.title}`);
-    if (result.html.metaDescription) console.log(`    Description: ${result.html.metaDescription.slice(0, 100)}${result.html.metaDescription.length > 100 ? '...' : ''}`);
+    if (result.html.metaDescription)
+      console.log(
+        `    Description: ${result.html.metaDescription.slice(0, 100)}${result.html.metaDescription.length > 100 ? '...' : ''}`,
+      );
     if (result.html.htmlLang) console.log(`    Language: ${result.html.htmlLang}`);
     if (result.html.metaGenerator) console.log(`    Generator: ${result.html.metaGenerator}`);
     if (result.html.canonicalUrl) console.log(`    Canonical: ${result.html.canonicalUrl}`);
@@ -288,10 +370,14 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
       console.log(`    Twitter Cards: ${twKeys.join(', ')}`);
     }
     if (result.html.scriptSources.length) {
-      console.log(`    Scripts (${result.html.scriptSources.length}): ${result.html.scriptSources.map(shortenUrl).join(', ')}`);
+      console.log(
+        `    Scripts (${result.html.scriptSources.length}): ${result.html.scriptSources.map(shortenUrl).join(', ')}`,
+      );
     }
     if (result.html.stylesheetSources.length) {
-      console.log(`    Stylesheets (${result.html.stylesheetSources.length}): ${result.html.stylesheetSources.map(shortenUrl).join(', ')}`);
+      console.log(
+        `    Stylesheets (${result.html.stylesheetSources.length}): ${result.html.stylesheetSources.map(shortenUrl).join(', ')}`,
+      );
     }
     if (result.html.comments.length) {
       console.log(`    HTML comments: ${result.html.comments.length}`);
@@ -309,23 +395,38 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
       }
     }
     if (result.html.formEndpoints?.length) {
-      console.log(`    Form endpoints (${result.html.formEndpoints.length}): ${result.html.formEndpoints.map(shortenUrl).join(', ')}`);
+      console.log(
+        `    Form endpoints (${result.html.formEndpoints.length}): ${result.html.formEndpoints.map(shortenUrl).join(', ')}`,
+      );
     }
   }
 
   // Analytics
   if (result.analytics) {
     const a = result.analytics;
-    const hasAny = a.ga4.length || a.gtm.length || a.adsense.length || a.umami.length || a.cloudflare.length || a.facebook.length || a.clarity.length || a.plausible.length || a.other.length;
+    const hasAny =
+      a.ga4.length ||
+      a.gtm.length ||
+      a.adsense.length ||
+      a.umami.length ||
+      a.cloudflare.length ||
+      a.facebook.length ||
+      a.clarity.length ||
+      a.plausible.length ||
+      a.other.length;
     if (hasAny) {
       console.log(c('bold', '  Analytics / Tracking'));
       const vendors = analyticsVendors(a);
-      if (vendors.length >= 2) console.log(`    ${c('cyan', `${vendors.length} analytics vendors (${vendors.join(', ')})`)}`);
+      if (vendors.length >= 2)
+        console.log(
+          `    ${c('cyan', `${vendors.length} analytics vendors (${vendors.join(', ')})`)}`,
+        );
       if (a.ga4.length) console.log(`    GA4: ${a.ga4.join(', ')}`);
       if (a.gtm.length) console.log(`    GTM: ${a.gtm.join(', ')}`);
       if (a.adsense.length) console.log(`    AdSense: ${a.adsense.join(', ')}`);
       if (a.umami.length) console.log(`    Umami: ${a.umami.map((u) => u.websiteId).join(', ')}`);
-      if (a.cloudflare.length) console.log(`    Cloudflare Web Analytics: ${a.cloudflare.join(', ')}`);
+      if (a.cloudflare.length)
+        console.log(`    Cloudflare Web Analytics: ${a.cloudflare.join(', ')}`);
       if (a.facebook.length) console.log(`    Facebook Pixel: ${a.facebook.join(', ')}`);
       if (a.clarity.length) console.log(`    Clarity: ${a.clarity.join(', ')}`);
       if (a.plausible.length) console.log(`    Plausible: ${a.plausible.join(', ')}`);
@@ -340,16 +441,26 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
   if (result.assets) {
     console.log(c('bold', '  Assets'));
     if (result.assets.faviconUrl) {
-      const hash = result.assets.faviconHash ? `hash: ${result.assets.faviconHash}` : c('yellow', 'declared but not fetchable');
+      const hash = result.assets.faviconHash
+        ? `hash: ${result.assets.faviconHash}`
+        : c('yellow', 'declared but not fetchable');
       console.log(`    Favicon: ${shortenUrl(result.assets.faviconUrl)} (${hash})`);
     } else {
       console.log(`    Favicon: ${c('dim', 'none')}`);
     }
-    console.log(`    CSS files: ${result.assets.cssHashes.length}${result.assets.cssHashes.length > 0 ? ` — ${result.assets.cssHashes.map((h) => shortenUrl(h.url)).join(', ')}` : ''}`);
-    console.log(`    JS files: ${result.assets.jsHashes.length}${result.assets.jsHashes.length > 0 ? ` — ${result.assets.jsHashes.map((h) => shortenUrl(h.url)).join(', ')}` : ''}`);
-    if (result.assets.fontFamilies.length) console.log(`    Fonts: ${result.assets.fontFamilies.join(', ')}`);
-    if (result.assets.fontSources.length) console.log(`    Font files: ${result.assets.fontSources.map(shortenUrl).join(', ')}`);
-    console.log(`    Images: ${result.assets.imageCount} in page${result.assets.ogImages.length > 0 ? ` + ${result.assets.ogImages.length} OG/meta` : ''}`);
+    console.log(
+      `    CSS files: ${result.assets.cssHashes.length}${result.assets.cssHashes.length > 0 ? ` — ${result.assets.cssHashes.map((h) => shortenUrl(h.url)).join(', ')}` : ''}`,
+    );
+    console.log(
+      `    JS files: ${result.assets.jsHashes.length}${result.assets.jsHashes.length > 0 ? ` — ${result.assets.jsHashes.map((h) => shortenUrl(h.url)).join(', ')}` : ''}`,
+    );
+    if (result.assets.fontFamilies.length)
+      console.log(`    Fonts: ${result.assets.fontFamilies.join(', ')}`);
+    if (result.assets.fontSources.length)
+      console.log(`    Font files: ${result.assets.fontSources.map(shortenUrl).join(', ')}`);
+    console.log(
+      `    Images: ${result.assets.imageCount} in page${result.assets.ogImages.length > 0 ? ` + ${result.assets.ogImages.length} OG/meta` : ''}`,
+    );
     if (result.assets.ogImages.length > 0) {
       for (const img of result.assets.ogImages) {
         console.log(`      ${c('dim', shortenUrl(img))}`);
@@ -360,30 +471,54 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
   // Robots / well-known files
   if (result.robots) {
     console.log(c('bold', '  Robots & Well-Known'));
-    console.log(`    robots.txt: ${result.robots.robotsTxt ? c('green', 'present') : c('dim', 'absent')}${result.robots.robotsTxtHash ? ` (hash: ${result.robots.robotsTxtHash})` : ''}${formatRobotsSummary(result.robots.robotsSummary)}`);
-    if (result.robots.sitemapUrls.length) console.log(`    Sitemap: ${result.robots.sitemapUrls.join(', ')}`);
-    const adsFacts = result.robots.adsTxt && result.robots.adsTxtPubIds.length
-      ? ` — ${result.robots.adsTxtPubIds.length} pub-id(s): ${result.robots.adsTxtPubIds.slice(0, 3).join(', ')}`
-      : '';
-    console.log(`    ads.txt: ${result.robots.adsTxt ? c('green', 'present') : c('dim', 'absent')}${adsFacts}`);
-    console.log(`    security.txt: ${result.robots.securityTxt ? c('green', 'present') : c('yellow', 'absent')}${formatSecurityTxtSummary(result.robots.securityTxtSummary)}`);
+    console.log(
+      `    robots.txt: ${result.robots.robotsTxt ? c('green', 'present') : c('dim', 'absent')}${result.robots.robotsTxtHash ? ` (hash: ${result.robots.robotsTxtHash})` : ''}${formatRobotsSummary(result.robots.robotsSummary)}`,
+    );
+    if (result.robots.sitemapUrls.length)
+      console.log(`    Sitemap: ${result.robots.sitemapUrls.join(', ')}`);
+    const adsFacts =
+      result.robots.adsTxt && result.robots.adsTxtPubIds.length
+        ? ` — ${result.robots.adsTxtPubIds.length} pub-id(s): ${result.robots.adsTxtPubIds.slice(0, 3).join(', ')}`
+        : '';
+    console.log(
+      `    ads.txt: ${result.robots.adsTxt ? c('green', 'present') : c('dim', 'absent')}${adsFacts}`,
+    );
+    console.log(
+      `    security.txt: ${result.robots.securityTxt ? c('green', 'present') : c('yellow', 'absent')}${formatSecurityTxtSummary(result.robots.securityTxtSummary)}`,
+    );
     const h = result.robots.humansTxtSummary;
     const humansFacts = h ? ` — ${h.lines} lines${h.contact ? `, Contact: ${h.contact}` : ''}` : '';
-    console.log(`    humans.txt: ${result.robots.humansTxt ? c('green', 'present') : c('dim', 'absent')}${humansFacts}`);
+    console.log(
+      `    humans.txt: ${result.robots.humansTxt ? c('green', 'present') : c('dim', 'absent')}${humansFacts}`,
+    );
   }
 
   // Security headers
   if (result.security) {
-    console.log(c('bold', '  Security Headers') + ` ${c(scoreColor(result.security.score), `(${result.security.score}/100)`)}`);
+    console.log(
+      c('bold', '  Security Headers') +
+        ` ${c(scoreColor(result.security.score), `(${result.security.score}/100)`)}`,
+    );
     for (const h of result.security.headers) {
-      const icon = h.rating === 'good' ? c('green', '+') : h.rating === 'warning' ? c('yellow', '~') : h.rating === 'missing' ? c('dim', '-') : c('red', '!');
+      const icon =
+        h.rating === 'good'
+          ? c('green', '+')
+          : h.rating === 'warning'
+            ? c('yellow', '~')
+            : h.rating === 'missing'
+              ? c('dim', '-')
+              : c('red', '!');
       console.log(`    ${icon} ${h.name}: ${h.detail}`);
     }
     if (result.security.reportEndpoints?.length) {
-      console.log(`    ${c('cyan', '◆')} Report collectors (CSP/NEL): ${result.security.reportEndpoints.join(', ')}`);
+      console.log(
+        `    ${c('cyan', '◆')} Report collectors (CSP/NEL): ${result.security.reportEndpoints.join(', ')}`,
+      );
     }
     if (result.security.formProviders.length) {
-      console.log(`    ${c('cyan', '◆')} Form/booking providers (CSP): ${result.security.formProviders.join(', ')}`);
+      console.log(
+        `    ${c('cyan', '◆')} Form/booking providers (CSP): ${result.security.formProviders.join(', ')}`,
+      );
     }
     if (result.exposedIdentifiers?.length) {
       const list = result.exposedIdentifiers.map((i) => `${i.value} (${i.source})`).join(', ');
@@ -394,13 +529,25 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
   // SEO
   if (result.seo) {
     const headline = seoHeadline(result.seo);
-    const color = result.seo.score === null ? 'dim' : headline.includes('(partial)') ? 'yellow' : scoreColor(result.seo.score);
+    const color =
+      result.seo.score === null
+        ? 'dim'
+        : headline.includes('(partial)')
+          ? 'yellow'
+          : scoreColor(result.seo.score);
     const noindexNote = result.seo.skipped?.length
       ? ` ${c('dim', '— noindex: canonical/hreflang/JSON-LD not scored')}`
       : '';
     console.log(`  ${c(color, headline)}${noindexNote}`);
     for (const check of result.seo.checks) {
-      const icon = check.rating === 'good' ? c('green', '+') : check.rating === 'warning' ? c('yellow', '~') : check.rating === 'missing' ? c('dim', '-') : c('red', '!');
+      const icon =
+        check.rating === 'good'
+          ? c('green', '+')
+          : check.rating === 'warning'
+            ? c('yellow', '~')
+            : check.rating === 'missing'
+              ? c('dim', '-')
+              : c('red', '!');
       console.log(`    ${icon} ${check.name}: ${check.detail}`);
     }
   }
@@ -454,7 +601,9 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
     console.log(c('bold', '  Page Audits'));
     for (const p of result.pageAudits) {
       if (!p.ok) {
-        console.log(`    ${c('yellow', p.route)} — ${c('red', p.statusCode ? `HTTP ${p.statusCode}` : 'unreachable')}`);
+        console.log(
+          `    ${c('yellow', p.route)} — ${c('red', p.statusCode ? `HTTP ${p.statusCode}` : 'unreachable')}`,
+        );
         continue;
       }
       const seoStr = p.seoScore !== null ? c(scoreColor(p.seoScore), pageSeoLabel(p)) : 'SEO n/a';
@@ -464,10 +613,14 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
       if (p.htmlLang) console.log(`      Lang: ${p.htmlLang}`);
       if (p.canonicalUrl) console.log(`      Canonical: ${shortenUrl(p.canonicalUrl)}`);
       if (p.hreflang.length) {
-        console.log(`      hreflang (${p.hreflang.length}): ${p.hreflang.map((h) => h.lang).join(', ')}`);
+        console.log(
+          `      hreflang (${p.hreflang.length}): ${p.hreflang.map((h) => h.lang).join(', ')}`,
+        );
       } else {
         const hreflangCheck = p.seoIssues.find((ch) => ch.name === 'Hreflang');
-        console.log(`      ${c('yellow', hreflangCheck ? `hreflang: ${hreflangCheck.detail}` : 'hreflang: none')}`);
+        console.log(
+          `      ${c('yellow', hreflangCheck ? `hreflang: ${hreflangCheck.detail}` : 'hreflang: none')}`,
+        );
       }
       if (p.formEndpoints.length) {
         console.log(`      Form endpoints: ${p.formEndpoints.map(shortenUrl).join(', ')}`);
@@ -475,7 +628,12 @@ function printScanResult(result: ScanResult, config: PeepConfig, verbose = false
       // The failing checks are what makes "SEO 79/100" actionable — same
       // +/~/- list the root scan prints, but only the misses.
       for (const check of p.seoIssues ?? []) {
-        const icon = check.rating === 'warning' ? c('yellow', '~') : check.rating === 'missing' ? c('dim', '-') : c('red', '!');
+        const icon =
+          check.rating === 'warning'
+            ? c('yellow', '~')
+            : check.rating === 'missing'
+              ? c('dim', '-')
+              : c('red', '!');
         console.log(`      ${icon} ${check.name}: ${check.detail}`);
       }
     }
@@ -496,8 +654,14 @@ function formatRobotsSummary(sum: RobotsTxtSummary | undefined): string {
   if (!sum) return '';
   const parts: string[] = [];
   if (sum.blocksAll) parts.push(c('yellow', 'Disallow / (all agents)'));
-  else if (sum.blockedAgents.length) parts.push(`blocks: ${sum.blockedAgents.slice(0, 5).join(', ')}${sum.blockedAgents.length > 5 ? ` +${sum.blockedAgents.length - 5}` : ''}`);
-  if (sum.disallowPaths.length) parts.push(`${sum.disallowPaths.length} disallow path(s): ${sum.disallowPaths.slice(0, 4).join(' ')}${sum.disallowPaths.length > 4 ? ' …' : ''}`);
+  else if (sum.blockedAgents.length)
+    parts.push(
+      `blocks: ${sum.blockedAgents.slice(0, 5).join(', ')}${sum.blockedAgents.length > 5 ? ` +${sum.blockedAgents.length - 5}` : ''}`,
+    );
+  if (sum.disallowPaths.length)
+    parts.push(
+      `${sum.disallowPaths.length} disallow path(s): ${sum.disallowPaths.slice(0, 4).join(' ')}${sum.disallowPaths.length > 4 ? ' …' : ''}`,
+    );
   return parts.length ? ` — ${parts.join('; ')}` : '';
 }
 
@@ -532,4 +696,3 @@ function shortenUrl(url: string): string {
     return url.length > 60 ? url.slice(0, 57) + '...' : url;
   }
 }
-

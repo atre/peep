@@ -1,6 +1,22 @@
-import { scanDomain, validateScannerNames, expandScanners, SELECTABLE_SCANNERS } from '../scanners/index.js';
+import {
+  scanDomain,
+  validateScannerNames,
+  expandScanners,
+  SELECTABLE_SCANNERS,
+} from '../scanners/index.js';
 import type { PeepConfig, CheckResult, ScanResult } from '../types.js';
-import { c, getCluster, scoreColor, isAdultCluster, describeHttpStatus, isErrorStatus, parsePagesFlag, emailAuthChecks, dmarcFixSuggestion, isExplicitHttpTarget } from '../utils.js';
+import {
+  c,
+  getCluster,
+  scoreColor,
+  isAdultCluster,
+  describeHttpStatus,
+  isErrorStatus,
+  parsePagesFlag,
+  emailAuthChecks,
+  dmarcFixSuggestion,
+  isExplicitHttpTarget,
+} from '../utils.js';
 import { seoHeadline } from './scan.js';
 
 const DEFAULT_SECURITY_THRESHOLD = 50;
@@ -66,8 +82,20 @@ export function evaluateCheck(
     failures.push(`HTTP ${code} — ${describeHttpStatus(code)}`);
   }
 
+  // Check 0b: auth-gated target — the fetched document is an IdP login page
+  // (e.g. whole host behind Cloudflare Access), so every content-derived gate
+  // below would grade the wrong document. Fail distinctly and skip those
+  // gates; DNS-based email auth (check 6b) still runs.
+  const authGate = scanResult.http?.authGate;
+  if (authGate) {
+    failures.push(
+      `Target requires authentication (${authGate.provider}) — scanned document is the login challenge, not the site (${authGate.detail})`,
+    );
+    notes.push('noindex/security/SEO/content gates not evaluated (auth-gated)');
+  }
+
   // Check 1: no adult signals on clean cluster
-  if (isCleanCluster && scanResult.content?.isAdult) {
+  if (!authGate && isCleanCluster && scanResult.content?.isAdult) {
     failures.push(
       `Adult content detected on clean cluster "${clusterName}" (score: ${scanResult.content.adultScore})`,
     );
@@ -77,13 +105,11 @@ export function evaluateCheck(
   // caller explicitly declared this a pre-launch scan (--expect noindex /
   // --prelaunch), in which case a noindex is the correct, intentional state
   // and converts to a PASS instead of a failure.
-  if (scanResult.isNoindex) {
+  if (!authGate && scanResult.isNoindex) {
     if (opts.expectNoindex) {
       notes.push('noindex (declared pre-launch)');
     } else {
-      failures.push(
-        `Site is NOINDEX — remove noindex meta tag / X-Robots-Tag before deploying`,
-      );
+      failures.push(`Site is NOINDEX — remove noindex meta tag / X-Robots-Tag before deploying`);
     }
   }
 
@@ -91,50 +117,67 @@ export function evaluateCheck(
   const ran = (name: string) => !selected || selected.has(name);
 
   // Check 3: security score >= threshold
-  if (ran('security')) {
+  if (!ran('security')) {
+    notes.push('security score not evaluated (excluded by --only)');
+  } else if (!authGate) {
     const secScore = scanResult.security?.score ?? 0;
     if (secScore < opts.securityThreshold) {
       failures.push(
         `Security score ${secScore}/100 is below threshold ${opts.securityThreshold} — fix security headers`,
       );
     }
-  } else {
-    notes.push('security score not evaluated (excluded by --only)');
   }
 
-  // Check 4: security.txt required
-  if (opts.requireSecurityTxt) {
+  // Check 4: security.txt required (skipped when auth-gated — the robots
+  // fetch was redirected to the login page too)
+  if (opts.requireSecurityTxt && !authGate) {
     if (!ran('robots')) {
       notes.push('security.txt not checked (robots excluded by --only)');
     } else if (!scanResult.robots?.securityTxt) {
-      failures.push(
-        `security.txt not found — required by --require-security-txt`,
-      );
+      failures.push(`security.txt not found — required by --require-security-txt`);
     }
   }
 
   // Check 5: SEO gates — root page and each --pages route.
   const minSeo = opts.minSeoScore ?? null;
-  const required = (opts.requiredSeoChecks ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean);
-  if (minSeo !== null || required.length > 0) {
+  const required = (opts.requiredSeoChecks ?? [])
+    .map((n) => n.trim().toLowerCase())
+    .filter(Boolean);
+  if ((minSeo !== null || required.length > 0) && !authGate) {
     if (!ran('seo') && !ran('html')) {
       notes.push('SEO gates not evaluated (html excluded by --only)');
     } else {
-      const targets: Array<{ label: string; score: number | null; failing: Array<{ name: string; detail: string }> }> = [];
+      const targets: Array<{
+        label: string;
+        score: number | null;
+        failing: Array<{ name: string; detail: string }>;
+      }> = [];
       if (scanResult.seo) {
-        targets.push({ label: '/', score: scanResult.seo.score, failing: scanResult.seo.checks.filter((ch) => ch.rating !== 'good') });
+        targets.push({
+          label: '/',
+          score: scanResult.seo.score,
+          failing: scanResult.seo.checks.filter((ch) => ch.rating !== 'good'),
+        });
       }
       for (const p of scanResult.pageAudits ?? []) {
         if (p.ok) targets.push({ label: p.route, score: p.seoScore, failing: p.seoIssues ?? [] });
       }
       const expectHreflang = opts.expectHreflang ?? [];
-      const hreflangExpectedNone = (route: string) => expectHreflang.some((e) =>
-        e.value === 'none' && (e.glob.endsWith('*') ? route.startsWith(e.glob.slice(0, -1)) : route === e.glob));
+      const hreflangExpectedNone = (route: string) =>
+        expectHreflang.some(
+          (e) =>
+            e.value === 'none' &&
+            (e.glob.endsWith('*') ? route.startsWith(e.glob.slice(0, -1)) : route === e.glob),
+        );
       for (const t of targets) {
-        const failing = hreflangExpectedNone(t.label) ? t.failing.filter((f) => f.name !== 'Hreflang') : t.failing;
+        const failing = hreflangExpectedNone(t.label)
+          ? t.failing.filter((f) => f.name !== 'Hreflang')
+          : t.failing;
         if (minSeo !== null && t.score !== null && t.score < minSeo) {
           const why = failing.map((f) => f.name).join(', ');
-          failures.push(`SEO score ${t.score}/100 on ${t.label} is below --min-seo ${minSeo}${why ? ` — failing: ${why}` : ''}`);
+          failures.push(
+            `SEO score ${t.score}/100 on ${t.label} is below --min-seo ${minSeo}${why ? ` — failing: ${why}` : ''}`,
+          );
         }
         for (const f of failing) {
           if (required.includes(f.name.toLowerCase())) {
@@ -147,10 +190,13 @@ export function evaluateCheck(
 
   // Check 6: every --pages route must answer (2xx) and, unless declared
   // pre-launch, must not be noindex — a route that 404s after a deploy is a
-  // broken deploy even when the homepage is fine.
-  for (const p of scanResult.pageAudits ?? []) {
+  // broken deploy even when the homepage is fine. Skipped when auth-gated —
+  // every route was redirected to the same login page.
+  for (const p of authGate ? [] : (scanResult.pageAudits ?? [])) {
     if (!p.ok) {
-      failures.push(`Route ${p.route} ${p.statusCode ? `returned HTTP ${p.statusCode}` : 'unreachable'}`);
+      failures.push(
+        `Route ${p.route} ${p.statusCode ? `returned HTTP ${p.statusCode}` : 'unreachable'}`,
+      );
     } else if (p.isNoindex && !opts.expectNoindex) {
       failures.push(`Route ${p.route} is NOINDEX — remove noindex before deploying`);
     } else if (p.isNoindex) {
@@ -169,7 +215,7 @@ export function evaluateCheck(
       } else {
         for (const ch of checks) {
           if (ch.name === 'DKIM') continue; // informational only — probed selectors aren't exhaustive
-          if (ch.rating === 'good') continue;
+          if (ch.rating === 'good' || ch.rating === 'info') continue; // info = covered by the org domain's DMARC
           let line = `${ch.name} ${ch.rating === 'missing' ? 'missing' : 'weak'} — ${ch.detail}`;
           if (ch.name === 'DMARC') {
             const fix = dmarcFixSuggestion(domain, scanResult);
@@ -200,9 +246,16 @@ export function evaluateCheck(
  */
 export function resolveExpectNoindex(flags: Record<string, string | boolean>): boolean {
   if (flags.stage !== undefined && flags.stage !== 'pre-launch') {
-    throw new Error(`unknown --stage value: ${String(flags.stage)} (only "pre-launch" is supported)`);
+    throw new Error(
+      `unknown --stage value: ${String(flags.stage)} (only "pre-launch" is supported)`,
+    );
   }
-  return flags.prelaunch === true || flags['allow-noindex'] === true || flags.stage === 'pre-launch' || String(flags.expect ?? '').toLowerCase() === 'noindex';
+  return (
+    flags.prelaunch === true ||
+    flags['allow-noindex'] === true ||
+    flags.stage === 'pre-launch' ||
+    String(flags.expect ?? '').toLowerCase() === 'noindex'
+  );
 }
 
 /**
@@ -225,14 +278,19 @@ export function buildCheckGateOptions(flags: Record<string, string | boolean>): 
   const only = flags.only ? String(flags.only).split(',') : undefined;
   const rawSeo = typeof flags['min-seo'] === 'string' ? Number(flags['min-seo']) : NaN;
   const minSeoScore = Number.isFinite(rawSeo) ? rawSeo : null;
-  const requiredSeoChecks = typeof flags['require-seo'] === 'string' ? String(flags['require-seo']).split(',') : [];
+  const requiredSeoChecks =
+    typeof flags['require-seo'] === 'string' ? String(flags['require-seo']).split(',') : [];
   const requireEmailAuth = flags['require-email-auth'] === true;
-  const expectHreflang = typeof flags['expect-hreflang'] === 'string'
-    ? String(flags['expect-hreflang']).split(',').map((entry) => {
-        const [glob, value] = entry.split(':');
-        return { glob: (glob ?? '').trim(), value: (value ?? '').trim() as 'none' };
-      }).filter((e) => e.glob && e.value === 'none')
-    : [];
+  const expectHreflang =
+    typeof flags['expect-hreflang'] === 'string'
+      ? String(flags['expect-hreflang'])
+          .split(',')
+          .map((entry) => {
+            const [glob, value] = entry.split(':');
+            return { glob: (glob ?? '').trim(), value: (value ?? '').trim() as 'none' };
+          })
+          .filter((e) => e.glob && e.value === 'none')
+      : [];
 
   return {
     clusterOverride,
@@ -260,7 +318,9 @@ export async function cmdCheck(
   if (only) {
     const unknown = validateScannerNames(only);
     if (unknown.length > 0) {
-      console.error(`Warning: unknown scanner(s) in --only: ${unknown.join(', ')}. Known: ${SELECTABLE_SCANNERS.join(', ')}`);
+      console.error(
+        `Warning: unknown scanner(s) in --only: ${unknown.join(', ')}. Known: ${SELECTABLE_SCANNERS.join(', ')}`,
+      );
     }
   }
   const skipWhois = !(only?.includes('whois') ?? false);
@@ -286,7 +346,12 @@ export async function cmdCheck(
     console.log(' done');
   }
 
-  const { clusterName, failures, notes } = evaluateCheck(domain, scanResult, config.fleet.clusters, gateOpts);
+  const { clusterName, failures, notes } = evaluateCheck(
+    domain,
+    scanResult,
+    config.fleet.clusters,
+    gateOpts,
+  );
   const secScore = scanResult.security?.score ?? 0;
   const minSeoScore = gateOpts.minSeoScore;
   const expectNoindex = gateOpts.expectNoindex;
@@ -324,29 +389,41 @@ export async function cmdCheck(
   // Show key metrics
   console.log('');
   const adultStatus = scanResult.content
-    ? (scanResult.content.isAdult ? c('red', 'ADULT') : c('green', 'CLEAN'))
+    ? scanResult.content.isAdult
+      ? c('red', 'ADULT')
+      : c('green', 'CLEAN')
     : c('dim', 'n/a');
   const httpStatus = scanResult.http?.statusCode;
   const indexStatus = isErrorStatus(httpStatus)
     ? c('red', `DOWN (HTTP ${httpStatus})`)
     : scanResult.isNoindex
-    ? (expectNoindex ? c('green', 'NOINDEX (pre-launch, expected)') : c('yellow', 'NOINDEX'))
-    : c('green', 'LIVE');
+      ? expectNoindex
+        ? c('green', 'NOINDEX (pre-launch, expected)')
+        : c('yellow', 'NOINDEX')
+      : c('green', 'LIVE');
   const secStatus = scanResult.security
     ? `${c(scoreColor(secScore, securityThreshold), String(secScore))}/100`
     : c('dim', 'n/a');
-  const seoStatus = scanResult.seo?.score != null
-    ? (() => {
-        const headline = seoHeadline(scanResult.seo);
-        const color = headline.includes('(partial)') ? 'yellow' : scoreColor(scanResult.seo!.score!, minSeoScore ?? 50);
-        return `  |  ${c(color, headline)}`;
-      })()
-    : '';
-  console.log(`  Content: ${adultStatus}  |  Index: ${indexStatus}  |  Security: ${secStatus}${seoStatus}`);
+  const seoStatus =
+    scanResult.seo?.score != null
+      ? (() => {
+          const headline = seoHeadline(scanResult.seo);
+          const color = headline.includes('(partial)')
+            ? 'yellow'
+            : scoreColor(scanResult.seo!.score!, minSeoScore ?? 50);
+          return `  |  ${c(color, headline)}`;
+        })()
+      : '';
+  console.log(
+    `  Content: ${adultStatus}  |  Index: ${indexStatus}  |  Security: ${secStatus}${seoStatus}`,
+  );
   if (scanResult.pageAudits?.length) {
     const routes = scanResult.pageAudits.map((p) => {
       if (!p.ok) return c('red', `${p.route} ✗`);
-      const score = p.seoScore != null ? c(scoreColor(p.seoScore, minSeoScore ?? 50), String(p.seoScore)) : 'n/a';
+      const score =
+        p.seoScore != null
+          ? c(scoreColor(p.seoScore, minSeoScore ?? 50), String(p.seoScore))
+          : 'n/a';
       return `${p.route} ${score}${p.isNoindex ? c('yellow', ' [noindex]') : ''}`;
     });
     console.log(`  Routes: ${routes.join('  ')}`);

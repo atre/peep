@@ -228,7 +228,7 @@ function diffEmailAuth(stats: DiffStats, changes: DiffEntry[], domain: string, a
       type: 'score_change',
       domain,
       detail: `${domain}: ${after.name} ${before.rating} → ${after.rating} (${before.value} → ${after.value})`,
-      severity: after.rating === 'good' ? undefined : after.rating === 'bad' || after.rating === 'missing' ? 'high' : 'medium',
+      severity: after.rating === 'good' || after.rating === 'info' ? undefined : after.rating === 'bad' || after.rating === 'missing' ? 'high' : 'medium',
     });
   }
 }

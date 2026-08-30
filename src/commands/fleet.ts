@@ -181,12 +181,12 @@ export async function cmdFleet(
     // DMARC p=none) — the same fact per-domain in `scan`, rolled up here.
     const spoofable = results
       .map((r) => ({ domain: r.domain, checks: emailAuthChecks(r.dns) }))
-      .filter((x): x is { domain: string; checks: EmailAuthCheck[] } => !!x.checks && x.checks.some((ch) => ch.rating !== 'good'));
+      .filter((x): x is { domain: string; checks: EmailAuthCheck[] } => !!x.checks && x.checks.some((ch) => ch.rating !== 'good' && ch.rating !== 'info'));
     if (spoofable.length > 0) {
       const label = quiet ? '' : '  ';
       console.error(`${label}${c('yellow', `${spoofable.length} site(s) with weak or missing email authentication (spoofable):`)}`);
       for (const x of spoofable) {
-        const why = x.checks.filter((ch) => ch.rating !== 'good').map((ch) => `${ch.name} ${ch.rating === 'missing' ? 'missing' : ch.value}`).join(', ');
+        const why = x.checks.filter((ch) => ch.rating !== 'good' && ch.rating !== 'info').map((ch) => `${ch.name} ${ch.rating === 'missing' ? 'missing' : ch.value}`).join(', ');
         console.error(`    ${x.domain.padEnd(30)} ${why}`);
       }
     }

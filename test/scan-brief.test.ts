@@ -58,3 +58,16 @@ test('scan errors appear as detail lines', () => {
   const lines = briefLines(scan({ errors: [{ scanner: 'tls', error: 'connection refused' }] }));
   assert.ok(lines.some((l) => l.includes('tls') && l.includes('connection refused')));
 });
+
+test('auth-gated host shows [AUTH-GATED] flag in the brief header', () => {
+  const lines = briefLines(scan({
+    http: {
+      statusCode: 200, headers: {}, serverHeader: null, poweredBy: null,
+      contentType: 'text/html', timing: 10, redirectChain: [], setCookies: [],
+      xRobotsTag: null, finalUrl: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/x',
+      acceptLanguage: null,
+      authGate: { provider: 'cloudflare-access', detail: 'final URL is the Access login page (team.cloudflareaccess.com)' },
+    },
+  }));
+  assert.match(lines[0]!, /\[AUTH-GATED\]/);
+});

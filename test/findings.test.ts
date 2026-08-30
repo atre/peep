@@ -73,3 +73,25 @@ test('real https target with the same missing SPF/DMARC still fires the crit fin
   assert.ok(findings.some((f) => f.id === 'email:example.com/spf' && f.severity === 'crit'));
   assert.ok(findings.some((f) => f.id === 'email:example.com/dmarc' && f.severity === 'crit'));
 });
+
+test('auth-gated scan → one auth-gated finding replaces security/SEO artifacts; DNS-based email findings stay', () => {
+  const gated = scan({
+    security: { score: 10, headers: [cspMissing], formProviders: [] },
+    seo: { score: 20, checks: [ogWarning], evaluated: 2, total: 12 },
+    dns: dns(), // SPF/DMARC missing → email findings must still be produced
+    http: {
+      statusCode: 200, headers: {}, serverHeader: null, poweredBy: null,
+      contentType: 'text/html', timing: 10, redirectChain: [], setCookies: [],
+      xRobotsTag: null, finalUrl: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/x',
+      acceptLanguage: null,
+      authGate: { provider: 'cloudflare-access', detail: 'final URL is the Access login page (team.cloudflareaccess.com)' },
+    },
+  });
+  const findings = toFindings(gated);
+  const ids = findings.map((f) => f.id);
+  assert.ok(ids.includes('sec:example.com/auth-gated'));
+  assert.equal(findings.find((f) => f.id === 'sec:example.com/auth-gated')!.severity, 'warn');
+  assert.ok(!ids.some((id) => id.includes('content-security-policy')));
+  assert.ok(!ids.some((id) => id.startsWith('seo:')));
+  assert.ok(ids.some((id) => id.startsWith('email:')));
+});

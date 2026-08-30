@@ -31,7 +31,10 @@ export function scanHtml(html: string): HtmlResult {
     htmlLang: extractAttribute(html, /<html[^>]+lang=['"]([^'"]+)['"]/i),
     headStructureHash: hashHeadStructure(html),
     bodyStructureHash: hashBodyStructure(html),
-    inlineScriptHashes: extractInlineHashes(html, /<script(?![^>]*src)[^>]*>([\s\S]*?)<\/script>/gi),
+    inlineScriptHashes: extractInlineHashes(
+      html,
+      /<script(?![^>]*src)[^>]*>([\s\S]*?)<\/script>/gi,
+    ),
     inlineStyleHashes: extractInlineHashes(html, /<style[^>]*>([\s\S]*?)<\/style>/gi),
     comments: extractComments(html),
     jsonLd: extractJsonLd(html),
@@ -97,7 +100,10 @@ function extractTwitterCards(html: string): Record<string, string> {
   for (const re of patterns) {
     let match: RegExpExecArray | null;
     while ((match = re.exec(html)) !== null) {
-      if (re.source.includes('content=') && re.source.indexOf('content=') < re.source.indexOf('name=')) {
+      if (
+        re.source.includes('content=') &&
+        re.source.indexOf('content=') < re.source.indexOf('name=')
+      ) {
         // content-first pattern: group 1=value, group 2=name
         if (match[2] && match[1]) tags[match[2]] = match[1];
       } else {
@@ -110,7 +116,10 @@ function extractTwitterCards(html: string): Record<string, string> {
 }
 
 function extractLink(html: string, rel: string): string | null {
-  const re = new RegExp(`<link[^>]+rel=['"]${escapeRegex(rel)}['"][^>]+href=['"]([^'"]+)['"]/?>`, 'i');
+  const re = new RegExp(
+    `<link[^>]+rel=['"]${escapeRegex(rel)}['"][^>]+href=['"]([^'"]+)['"]/?>`,
+    'i',
+  );
   const match = html.match(re);
   return match?.[1] ?? null;
 }
@@ -154,19 +163,20 @@ function hashHeadStructure(html: string): string {
 function hashBodyStructure(html: string): string {
   const body = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i)?.[1] ?? '';
   // Extract top-level structural elements
-  const structure = body
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .match(/<(?:header|nav|main|section|article|aside|footer|div)[^>]*/gi)
-    ?.map((tag) => {
-      // Keep tag name + class/id for structure fingerprinting
-      const name = tag.match(/<([a-z]+)/i)?.[1] ?? '';
-      const cls = tag.match(/class=['"]([^'"]+)['"]/i)?.[1] ?? '';
-      const id = tag.match(/id=['"]([^'"]+)['"]/i)?.[1] ?? '';
-      return `${name}:${cls}:${id}`;
-    })
-    .join('|') ?? '';
+  const structure =
+    body
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .match(/<(?:header|nav|main|section|article|aside|footer|div)[^>]*/gi)
+      ?.map((tag) => {
+        // Keep tag name + class/id for structure fingerprinting
+        const name = tag.match(/<([a-z]+)/i)?.[1] ?? '';
+        const cls = tag.match(/class=['"]([^'"]+)['"]/i)?.[1] ?? '';
+        const id = tag.match(/id=['"]([^'"]+)['"]/i)?.[1] ?? '';
+        return `${name}:${cls}:${id}`;
+      })
+      .join('|') ?? '';
   return shortHash(structure);
 }
 
@@ -243,15 +253,25 @@ const MAX_EMAILS = 20;
  *  addresses in body text (nav/footer contact info, unmasked support emails). */
 function extractEmails(html: string): string[] {
   const emails = new Set<string>();
-  const mailtoRe = /mailto:([^"'?\s]+)/gi;
+  // `\\` excluded: a mailto inside an escaped JSON string (Next.js flight
+  // data, double-encoded JSON-LD) reads `\"mailto:x@y\"` — without it the
+  // trailing backslash lands in the captured address.
+  const mailtoRe = /mailto:([^"'?\s\\]+)/gi;
   let m: RegExpExecArray | null;
   while ((m = mailtoRe.exec(html)) !== null) {
     if (m[1]) emails.add(decodeHtmlEntities(m[1]).toLowerCase());
   }
-  const text = html.replace(/<[^>]+>/g, ' ');
+  // Bare addresses in VISIBLE text only — script/style bodies are code, not
+  // contact info (a Sentry DSN's key@host shape would otherwise read as an
+  // exposed email), and a URL's userinfo (https://key@host/…) isn't one either.
+  const text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ');
   let em: RegExpExecArray | null;
   const bareRe = new RegExp(EMAIL_RE.source, 'g');
   while ((em = bareRe.exec(text)) !== null) {
+    if (text.slice(Math.max(0, em.index - 2), em.index) === '//') continue;
     emails.add(em[0].toLowerCase());
   }
   return [...emails].slice(0, MAX_EMAILS);

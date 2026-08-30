@@ -175,7 +175,7 @@ Peep runs 11 scanners across three phases, plus two derived scores (`seo`, `secu
 
 | Scanner | What it checks |
 |---|---|
-| `dns` | A, AAAA, MX, TXT, NS, CNAME, CAA records; Google/Bing/Facebook verification tokens; parsed SPF (`include:`, `ip4:`/`ip6:`, terminal `all`) and `_dmarc` (policy, `rua`/`ruf` mailboxes) with a spoofability verdict (`+ SPF: -all …` / `- DMARC: none — spoofed mail is still delivered`) |
+| `dns` | A, AAAA, MX, TXT, NS, CNAME, CAA records; Google/Bing/Facebook verification tokens; parsed SPF (`include:`, `ip4:`/`ip6:`, terminal `all`) and `_dmarc` (policy, `rua`/`ruf` mailboxes) with a spoofability verdict (`+ SPF: -all …` / `- DMARC: none — spoofed mail is still delivered`); subdomains without their own `_dmarc` fall back to the organizational domain's record (`dmarcOrg`) |
 | `http` | Status, headers, timing, full redirect chain (manual hop-by-hop, max 10), cookies, X-Robots-Tag |
 | `tls` | Certificate issuer, SAN list, protocol, cipher, expiry |
 | `whois` | Registrar, registrant org, creation/expiration dates (RDAP fallback for .dev, .app, etc.) |
@@ -232,6 +232,20 @@ Peep detects sites that are not yet indexable and marks them as `NOINDEX`. A sit
 - `X-Robots-Tag: noindex` response header is set
 
 `NOINDEX` status is shown prominently in `scan`, `fleet`, and `report` output. The `check` command will fail if the site is still `NOINDEX`.
+
+## Auth-Gated Targets
+
+A host fully behind an identity gate (detected: Cloudflare Access — login-page
+final URL, `cf-access-domain` header, or `www-authenticate: Cloudflare-Access`)
+makes every fetch land on the IdP challenge page, so HTML-derived checks would
+grade that page, not the site. Peep flags this as `AUTH-GATED`: scan output
+carries a prominent warning, `--brief` replaces the SEO/security detail lines
+with a single "target requires authentication" line, `findings[]` collapses to
+one `sec:<domain>/auth-gated` warning, and `check` fails with a distinct
+message while skipping the noindex/security/SEO/content gates. DNS-based
+email-auth checks still run (a gated subdomain without records of its own is
+judged against the organizational domain's DMARC — see *Email authentication*). Raw JSON keeps the login page's
+scan data, annotated by `http.authGate`.
 
 ## Grey-red Classification
 
@@ -365,6 +379,15 @@ CAA records and prints a verdict per record:
   `v=spf1 -all`.
 - **DMARC** — `p=reject`/`quarantine` is good; `p=none` (monitoring) and
   `pct<100` are warnings; missing means SPF/DKIM failures are never enforced.
+- **Subdomains** — no `_dmarc.<host>` record → the organizational domain's
+  `_dmarc` is consulted (RFC 7489 §6.6.3); its `sp=` (default `p=`) governs the
+  subdomain. Enforcing (`reject`/`quarantine`) → `i DMARC: inherited from
+  example.com sp=reject` (info — never a finding, passes
+  `--require-email-auth`); `sp=none` → warning; no org record → missing. A
+  subdomain with **no MX** under an enforcing org policy also reports *SPF* as
+  info (`no MX; covered by example.com DMARC sp=reject`) — it sends no mail and
+  spoofing is already blocked. Org domain = last two labels (three under
+  `co.uk`/`org.uk`/`com.au`/`co.jp`/`com.br`/`co.nz`); JSON: `dns.dmarcOrg`.
 - **DKIM** — informational: common selectors (`default`, `google`, `resend`,
   `zoho`, `k1`, `selector1/2`, …) are probed at `<sel>._domainkey.<domain>`;
   a hit lists the selectors, a miss says which were probed (a sender's real

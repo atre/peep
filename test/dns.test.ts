@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { isDkimRecord } from '../src/scanners/dns.js';
 
 // DNS scanner uses Node's dns.promises — test the verification token extraction logic
 
@@ -41,4 +42,25 @@ test('MX record structure matches expected shape', () => {
   // Verify string interpolation works (was [object Object] bug)
   const formatted = mxRecords.map((m) => `${m.exchange} (${m.priority})`).join(', ');
   assert.equal(formatted, 'mx1.example.com (10), mx2.example.com (20)');
+});
+
+test('DKIM: bare p= record without v= tag is valid (Resend shape — the 2026-08-30 false negative)', () => {
+  assert.equal(isDkimRecord('p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCwiQWG8kIoR7kM1EGpd9C0'), true);
+});
+
+test('DKIM: v=DKIM1 record with key is valid', () => {
+  assert.equal(isDkimRecord('v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEB'), true);
+});
+
+test('DKIM: revoked/empty p= rejected, with and without v= tag', () => {
+  assert.equal(isDkimRecord('v=DKIM1; p='), false);
+  assert.equal(isDkimRecord('p='), false);
+  assert.equal(isDkimRecord('v=DKIM1; h=sha256; p=;'), false);
+});
+
+test('DKIM: non-DKIM1 v= tag and unrelated TXT records rejected', () => {
+  assert.equal(isDkimRecord('v=DKIM2; p=MIGf'), false);
+  assert.equal(isDkimRecord('v=spf1 include:_spf.google.com ~all'), false);
+  assert.equal(isDkimRecord('sp=MIGf'), false);
+  assert.equal(isDkimRecord('google-site-verification=abc123'), false);
 });

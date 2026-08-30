@@ -68,11 +68,13 @@ function rawFetchWithHostOverride(url: string, config: ScanningConfig): Promise<
             if (value === undefined) continue;
             for (const v of Array.isArray(value) ? value : [value]) respHeaders.append(key, v);
           }
-          resolve(new Response(Buffer.concat(chunks), {
-            status: res.statusCode || 502,
-            statusText: res.statusMessage ?? '',
-            headers: respHeaders,
-          }));
+          resolve(
+            new Response(Buffer.concat(chunks), {
+              status: res.statusCode || 502,
+              statusText: res.statusMessage ?? '',
+              headers: respHeaders,
+            }),
+          );
         });
       },
     );
@@ -80,6 +82,45 @@ function rawFetchWithHostOverride(url: string, config: ScanningConfig): Promise<
     req.on('timeout', () => req.destroy(new Error('request timed out')));
     req.end();
   });
+}
+
+/**
+ * Auth-gate detection: a host fully behind Cloudflare Access 302s every path
+ * to <team>.cloudflareaccess.com/cdn-cgi/access/…, so the followed redirect
+ * chain lands on the IdP challenge page and every HTML-derived scanner would
+ * grade THAT document, not the site. Flag it so downstream output can say
+ * "requires authentication" instead of reporting artifacts of the login page.
+ * `headers` must already be lowercase-keyed (as scanHttp collects them).
+ */
+export function detectAuthGate(
+  finalUrl: string | null,
+  headers: Record<string, string>,
+): { provider: string; detail: string } | undefined {
+  try {
+    const u = finalUrl ? new URL(finalUrl) : null;
+    if (
+      u &&
+      u.hostname.endsWith('.cloudflareaccess.com') &&
+      u.pathname.startsWith('/cdn-cgi/access/')
+    ) {
+      return {
+        provider: 'cloudflare-access',
+        detail: `final URL is the Access login page (${u.hostname})`,
+      };
+    }
+  } catch {
+    /* unparseable finalUrl — header checks below still apply */
+  }
+  if (headers['cf-access-domain']) {
+    return {
+      provider: 'cloudflare-access',
+      detail: `cf-access-domain: ${headers['cf-access-domain']}`,
+    };
+  }
+  if (/^cloudflare-access\b/i.test(headers['www-authenticate'] ?? '')) {
+    return { provider: 'cloudflare-access', detail: 'www-authenticate: Cloudflare-Access' };
+  }
+  return undefined;
 }
 
 export async function scanHttp(domain: string, config: ScanningConfig): Promise<HttpScanOutput> {
@@ -183,6 +224,9 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
   const rawCookies = response.headers.getSetCookie?.() ?? [];
   setCookies.push(...rawCookies);
 
+  const finalUrl = response.url || finalRequestUrl || null;
+  const authGate = detectAuthGate(finalUrl, headers);
+
   return {
     result: {
       statusCode: response.status,
@@ -194,8 +238,9 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
       redirectChain,
       setCookies,
       xRobotsTag: headers['x-robots-tag'] ?? null,
-      finalUrl: response.url || finalRequestUrl || null,
+      finalUrl,
       acceptLanguage: config.acceptLanguage ?? null,
+      ...(authGate ? { authGate } : {}),
     },
     body,
   };

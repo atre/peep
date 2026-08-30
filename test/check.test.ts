@@ -212,3 +212,23 @@ test('resolveExpectNoindex: existing aliases still work, and false by default', 
 test('resolveExpectNoindex: unknown --stage value throws, not a silent no-op', () => {
   assert.throws(() => resolveExpectNoindex({ stage: 'staging' }), /unknown --stage value/);
 });
+
+test('auth-gated scan → single distinct failure; noindex/security/SEO/content gates skipped', () => {
+  const gated = scan({
+    isNoindex: true, // the login page carries its own noindex — must not double-fail
+    security: { score: 10, headers: [], formProviders: [] },
+    http: {
+      statusCode: 200, headers: { 'cf-access-domain': 'staging.example.com' },
+      serverHeader: null, poweredBy: null, contentType: 'text/html', timing: 10,
+      redirectChain: ['https://team.cloudflareaccess.com/cdn-cgi/access/login/staging.example.com'],
+      setCookies: [], xRobotsTag: null,
+      finalUrl: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/staging.example.com',
+      acceptLanguage: null,
+      authGate: { provider: 'cloudflare-access', detail: 'final URL is the Access login page (team.cloudflareaccess.com)' },
+    },
+  });
+  const res = evaluateCheck('example.com', gated, {}, opts());
+  assert.equal(res.failures.length, 1);
+  assert.match(res.failures[0]!, /requires authentication \(cloudflare-access\)/);
+  assert.ok(res.notes.some((n) => n.includes('auth-gated')));
+});

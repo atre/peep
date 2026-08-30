@@ -254,3 +254,22 @@ test('emails: capped at 20', () => {
   const r = scanHtml(html);
   assert.equal(r.emails.length, 20);
 });
+
+test('emails: DSNs in script bodies, style content, and URL userinfo are not exposed emails', () => {
+  const html = `<html><body>
+    <a href="mailto:contact@shop.example">mail us</a>
+    <p>support@shop.example</p>
+    <script>window.SENTRY_DSN="https://0123456789abcdef0123456789abcdef@o123456.ingest.de.sentry.io/123";</script>
+    <style>.x::after{content:"style@style.example"}</style>
+    <p>docs at https://user@bare-url.example/path</p>
+  </body></html>`;
+  const r = scanHtml(html);
+  assert.deepEqual([...r.emails].sort(), ['contact@shop.example', 'support@shop.example']);
+});
+
+test('emails: mailto inside escaped JSON string does not capture the trailing backslash', () => {
+  const html = '<script>self.__next_f.push("{\\"href\\":\\"mailto:hello@shop.example\\"}")</script><a href="mailto:hi@shop.example">hi</a>';
+  const r = scanHtml(html);
+  assert.ok(r.emails.includes('hi@shop.example'));
+  assert.ok(!r.emails.some((e) => e.includes('\\')));
+});
