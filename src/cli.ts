@@ -90,6 +90,18 @@ export function parseArgs(argv: string[]): CliArgs {
     i++;
   }
 
+  // `--json` is the fleet-wide spelling (hub TOOLS.md § Finding schema); peep's
+  // own flag is `-f json`. `json` was already in BOOLEAN_FLAGS but nothing mapped
+  // it onto `format`, so `peep scan example.com --json` printed HUMAN TEXT and
+  // exited 0 — a consumer asking for JSON got prose with no signal at all. Worse
+  // than erroring, which is why hub-tui had to spell peep's args out by hand.
+  if (flags.json === true) {
+    if (typeof flags.format === 'string' && flags.format !== 'json') {
+      throw new Error(`--json conflicts with --format ${flags.format} — pass one or the other`);
+    }
+    flags.format = 'json';
+  }
+
   return { command, domains, flags };
 }
 
@@ -145,7 +157,7 @@ DERIVED SCORES (selectable via --only)
 
 FLAGS
   --format, -f <fmt>     Output format: text or json (default: text)
-  -j                     Shorthand for --format json
+  --json, -j             Shorthand for --format json (fleet-standard spelling)
   --out, -o <file>       Write output to file (scan/classify: always JSON;
                           correlate/report: .json → JSON, else text report)
   --config, -c <path>    Custom .peeprc config path

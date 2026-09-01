@@ -175,3 +175,35 @@ test('value-taking flags still consume their value before a domain', () => {
   assert.equal(r.flags['min-score'], '70');
   assert.deepEqual(r.domains, ['example.com']);
 });
+
+// `--json` sat in BOOLEAN_FLAGS but was never mapped onto `format`, so
+// `peep scan x --json` printed human text and exited 0 — a consumer asking for
+// JSON got prose with no signal. The fleet contract spells this flag `--json`
+// everywhere (hub TOOLS.md § Finding schema).
+test('--json selects the json formatter, same as -f json and -j', () => {
+  const long = parseArgs(['node', 'peep', 'scan', 'example.com', '--json']);
+  const short = parseArgs(['node', 'peep', 'scan', 'example.com', '-j']);
+  const explicit = parseArgs(['node', 'peep', 'scan', 'example.com', '-f', 'json']);
+  assert.equal(long.flags.format, 'json');
+  assert.equal(short.flags.format, 'json');
+  assert.equal(explicit.flags.format, 'json');
+  assert.deepEqual(long.domains, ['example.com']);
+});
+
+test('--json does not swallow a following domain', () => {
+  const a = parseArgs(['node', 'peep', 'scan', '--json', 'example.com']);
+  assert.equal(a.flags.format, 'json');
+  assert.deepEqual(a.domains, ['example.com']);
+});
+
+test('--json with a conflicting --format errors instead of silently picking one', () => {
+  assert.throws(
+    () => parseArgs(['node', 'peep', 'scan', 'example.com', '--json', '--format', 'text']),
+    /--json conflicts with --format text/,
+  );
+});
+
+test('--json --format json is not a conflict', () => {
+  const a = parseArgs(['node', 'peep', 'scan', 'example.com', '--json', '--format', 'json']);
+  assert.equal(a.flags.format, 'json');
+});
