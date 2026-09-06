@@ -26,6 +26,21 @@ export function toFindings(result: ScanResult): Finding[] {
   const findings: Finding[] = [];
   const domain = result.domain;
 
+  // A scanner that could not run at all is a crit finding, first in the list —
+  // a total failure must never render as a shorter (greener-looking) findings
+  // list. Deliberate skips (explicit http:// target, --skip-whois) and the
+  // informational `pages` note are not failures.
+  for (const e of result.errors) {
+    if (e.scanner === 'pages' || e.error.startsWith('skipped')) continue;
+    findings.push({
+      id: `scan:${domain}/${e.scanner}`,
+      scope: 'site',
+      severity: 'crit',
+      title: `${e.scanner} scanner failed: ${e.error}`,
+      hint: `peep scan ${domain} --only ${e.scanner}`,
+    });
+  }
+
   // An auth-gated target (e.g. whole host behind Cloudflare Access) means the
   // fetched document is the IdP's login page — its security/SEO checks would
   // be artifacts of the wrong document, so emit one finding saying so instead.
@@ -45,16 +60,45 @@ export function toFindings(result: ScanResult): Finding[] {
   }
 
   for (const h of gate ? [] : (result.security?.headers ?? [])) {
-    const severity = severityFor(h.rating);
+    // Missing hardening headers are warn — a default absent on ten fleet
+    // domains is not ten crits; `bad` (an actively wrong value, e.g.
+    // Referrer-Policy: unsafe-url) stays crit. Exception: HSTS missing on a
+    // host that answers plain HTTP is exploitable (no upgrade path), so it's
+    // crit too.
+    let severity: 'crit' | 'warn' | null = null;
+    if (h.rating === 'bad') severity = 'crit';
+    else if (h.rating === 'missing') severity = 'warn';
     if (!severity) continue;
+    const hstsPlainHttp =
+      h.name === 'Strict-Transport-Security' &&
+      h.rating === 'missing' &&
+      result.http?.finalUrl?.startsWith('http://');
+    if (hstsPlainHttp) severity = 'crit';
+    const detail = hstsPlainHttp ? `${h.detail} — host answers plain HTTP` : h.detail;
     findings.push({
       id: `sec:${domain}/${slug(h.name)}`,
       scope: 'site',
       severity,
       title: `${h.name}: ${h.detail}`,
-      detail: h.detail,
+      detail,
       hint: `peep scan ${domain} --only security`,
     });
+  }
+
+  // Certificate expiry — same escalation shape as `check`'s text thresholds
+  // (src/commands/scan.ts) but as a finding so fleet tooling sees it too.
+  if (result.tls && result.tls.daysUntilExpiry !== null) {
+    const d = result.tls.daysUntilExpiry;
+    const severity = d <= 14 ? 'crit' : d <= 30 ? 'warn' : null;
+    if (severity) {
+      findings.push({
+        id: `sec:${domain}/tls-expiry`,
+        scope: 'site',
+        severity,
+        title: d < 0 ? `certificate expired ${-d} days ago` : `certificate expires in ${d} days`,
+        hint: `peep scan ${domain} --only tls`,
+      });
+    }
   }
 
   for (const ch of gate ? [] : (result.seo?.checks ?? [])) {
@@ -84,4 +128,67 @@ export function toFindings(result: ScanResult): Finding[] {
   }
 
   return findings;
+}
+
+/**
+ * Fold a `sec:`/`seo:`/`email:`/`scan:` id shared by ≥ 2 domains into one
+ * `<prefix>:fleet/<slug>` finding (worst severity, sorted domain list, count)
+ * — a fleet's ten identical "CSP missing" findings carry one fact, not ten.
+ * Every id whose rollup key (prefix + slug, domain wildcarded) was not
+ * shared stays as-is, in input order. Text equivalent: `rollupCheckFailures()`
+ * in commands/fleet.ts (that one groups `check` failure strings, not findings).
+ */
+export function rollupFindings(results: ScanResult[]): Finding[] {
+  const totalDomains = results.length;
+  const idKey = (id: string): { prefix: string; slug: string } | null => {
+    const m = /^([^:]+):[^/]+\/(.+)$/.exec(id);
+    return m ? { prefix: m[1], slug: m[2] } : null;
+  };
+
+  const groups = new Map<string, { prefix: string; slug: string; members: Array<{ domain: string; finding: Finding }> }>();
+  for (const r of results) {
+    for (const f of r.findings ?? []) {
+      const k = idKey(f.id);
+      if (!k) continue;
+      const key = `${k.prefix}:*/${k.slug}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = { prefix: k.prefix, slug: k.slug, members: [] };
+        groups.set(key, g);
+      }
+      g.members.push({ domain: r.domain, finding: f });
+    }
+  }
+
+  const rolledKeys = new Set<string>();
+  const rollups: Finding[] = [];
+  for (const [key, g] of groups) {
+    const domains = [...new Set(g.members.map((m) => m.domain))].sort();
+    if (domains.length < 2) continue;
+    rolledKeys.add(key);
+    const severity = g.members.some((m) => m.finding.severity === 'crit') ? 'crit' : 'warn';
+    rollups.push({
+      id: `${g.prefix}:fleet/${g.slug}`,
+      scope: 'site',
+      severity,
+      title: `${g.slug} on ${domains.length}/${totalDomains} domains`,
+      detail: domains.join(', '),
+      count: domains.length,
+      domains,
+      hint: g.members[0].finding.hint,
+    });
+  }
+  rollups.sort((a, b) => (b.count ?? 0) - (a.count ?? 0) || a.id.localeCompare(b.id));
+
+  const rest: Finding[] = [];
+  for (const r of results) {
+    for (const f of r.findings ?? []) {
+      const k = idKey(f.id);
+      const key = k ? `${k.prefix}:*/${k.slug}` : null;
+      if (key && rolledKeys.has(key)) continue;
+      rest.push(f);
+    }
+  }
+
+  return [...rollups, ...rest];
 }

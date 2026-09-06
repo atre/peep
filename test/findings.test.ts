@@ -34,7 +34,7 @@ test('missing security header → crit finding; DMARC p=none → warn finding; g
   }));
   const sec = findings.find((f) => f.id === 'sec:example.com/content-security-policy');
   assert.ok(sec, 'expected sec:example.com/content-security-policy');
-  assert.equal(sec!.severity, 'crit');
+  assert.equal(sec!.severity, 'warn');
   assert.equal(sec!.scope, 'site');
   assert.equal(sec!.hint, 'peep scan example.com --only security');
 

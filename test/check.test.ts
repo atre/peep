@@ -117,8 +117,19 @@ test('critical scanner errors (dns/http/tls) fail the gate', () => {
   assert.match(r.failures[0], /Critical scanner error \[http\]/);
 });
 
-test('non-critical scanner errors (e.g. whois) do not fail the gate', () => {
+test('any real scanner failure (e.g. whois) fails the gate, not just dns/http/tls', () => {
   const r = evaluateCheck('example.com', scan({ errors: [{ scanner: 'whois', error: 'timeout' }] }), {}, opts());
+  assert.equal(r.failures.length, 1);
+  assert.match(r.failures[0], /Critical scanner error \[whois\]: timeout/);
+});
+
+test('a deliberate skip (explicit http:// target) does not fail the gate', () => {
+  const r = evaluateCheck('example.com', scan({ errors: [{ scanner: 'tls', error: 'skipped (explicit http:// target)' }] }), {}, opts());
+  assert.deepEqual(r.failures, []);
+});
+
+test('the informational pages note does not fail the gate', () => {
+  const r = evaluateCheck('example.com', scan({ errors: [{ scanner: 'pages', error: 'no sitemap pages found' }] }), {}, opts());
   assert.deepEqual(r.failures, []);
 });
 

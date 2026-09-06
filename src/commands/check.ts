@@ -227,9 +227,12 @@ export function evaluateCheck(
     }
   }
 
-  // Check 7: no critical scan errors
-  const criticalErrors = scanResult.errors.filter((e) =>
-    ['dns', 'http', 'tls'].includes(e.scanner),
+  // Check 7: no critical scan errors — any scanner that actually failed, not
+  // just dns/http/tls (a failed `security` scanner used to fail nothing).
+  // `pages` is informational, and a deliberate skip (explicit http:// target,
+  // --skip-whois) is not a failure.
+  const criticalErrors = scanResult.errors.filter(
+    (e) => e.scanner !== 'pages' && !e.error.startsWith('skipped'),
   );
   for (const e of criticalErrors) {
     failures.push(`Critical scanner error [${e.scanner}]: ${e.error}`);

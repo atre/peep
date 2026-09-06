@@ -8,6 +8,7 @@ import type {
   SecurityTxtSummary,
   SeoResult,
   PageAudit,
+  Finding,
 } from '../types.js';
 import {
   c,
@@ -89,7 +90,7 @@ export async function cmdScan(
     }
   }
 
-  const jsonOut = JSON.stringify(results.length === 1 ? results[0] : results, null, 2);
+  const jsonOut = JSON.stringify(scanEnvelope(results), null, 2);
 
   if (outFile) {
     // scan has no plain-text serialization, so --out always writes JSON
@@ -110,6 +111,20 @@ export async function cmdScan(
   });
 
   if (hasAdultOnClean) process.exit(2);
+}
+
+/**
+ * Top-level JSON shape for `scan`: a single domain stays the bare report
+ * (already has `findings[]`); two or more get a top-level `findings[]` too,
+ * so a generic consumer always reads `findings` at the top of the envelope
+ * instead of needing `[].findings` for one shape and `results[].findings`
+ * for the other.
+ */
+export function scanEnvelope(
+  results: ScanResult[],
+): ScanResult | { results: ScanResult[]; findings: Finding[] } {
+  if (results.length === 1) return results[0];
+  return { results, findings: results.flatMap((r) => r.findings ?? []) };
 }
 
 /** Per-page SEO label: appends "(N/total pass)" so a "92/100" with one `~` line

@@ -426,13 +426,39 @@ treated as untrusted input:
 
 ## JSON output
 
-`-j` / `--format json` emits the full `ScanResult`. Additive fields exist
-for fleet tooling (pulse, brief) so every tool reads one shape:
+`--json` / `-j` (or `--format json`) emits one of three top-level shapes,
+every one carrying a `findings[]` — every non-good security header, SEO
+check, SPF/DMARC/DKIM check, and scanner that failed to run, as
+`{ id, scope: 'site', severity: 'crit'|'warn', title, detail?, hint? }`
+(ids `sec:<domain>/<header>`, `seo:<domain>/<check>`,
+`email:<domain>/<spf|dmarc|dkim>`, `scan:<domain>/<scanner>`). `missing`/`bad`
+security headers are `crit` unless the header is merely `missing` (then
+`warn`) — except HSTS missing on a host that answers plain HTTP, and a
+certificate expiring within 30 days, which are `crit` regardless:
 
-- `findings[]` — every non-good security header, SEO check and SPF/DMARC/DKIM
-  check as `{ id, scope: 'site', severity: 'crit'|'warn', title, detail, hint }`,
-  ids `sec:<domain>/<header>`, `seo:<domain>/<check>`, `email:<domain>/<spf|dmarc|dkim>`
-  (`missing`/`bad` → `crit`, `warning` → `warn`).
+- `peep scan <domain> -j` (one domain) — the report itself; `findings[]` is
+  a field on it, same as any other `ScanResult` field.
+- `peep scan <domain1> <domain2> ... -j` (two or more) — `{ results, findings }`:
+  `results` is the array of per-domain reports, `findings` is every result's
+  `findings[]` concatenated, so a consumer reads one top-level array either way.
+- `peep fleet -j` — `{ results, check, findings }`: `results`/`check` as
+  before, `findings` is the fleet rollup — an id shared by 2+ domains folds
+  into one `sec:fleet/<check>` finding (`count`, `domains`, worst severity
+  of the members); a finding unique to one domain stays under its own id.
+
+One real record (`peep scan example.com --json | jq '.findings[] | select(.id | startswith("sec:"))' | head -1`):
+
+```json
+{
+  "id": "sec:example.com/strict-transport-security",
+  "scope": "site",
+  "severity": "warn",
+  "title": "Strict-Transport-Security: HSTS not set — site can be accessed over plain HTTP",
+  "detail": "HSTS not set — site can be accessed over plain HTTP",
+  "hint": "peep scan example.com --only security"
+}
+```
+
 - `whois.expiresIn` — days until the registration expires (negative = expired,
   `null` when unknown), present whenever the whois scanner ran.
 - `exposedIdentifiers[]` — e-mail addresses seen in DMARC `rua`/`ruf`, CAA
@@ -440,7 +466,16 @@ for fleet tooling (pulse, brief) so every tool reads one shape:
 
 Volatile fields (`timestamp`, `duration`, `http.timing`, TLS expiry, per-build
 asset hashes) are never compared by `peep diff`; its footer says how many
-fields were compared and which were ignored.
+fields were compared and which were ignored. `peep diff` reads all three
+envelope shapes above, plus a bare `ScanResult[]` array and a correlation
+report.
+
+## Not in scope: is this repo safe to push?
+
+peep scans *domains* — it has no `--staged` flag or diff mode over this
+(or any) repo's working tree. Pre-push repo hygiene (secrets, leaked
+identifiers) is the `secrets` gate: `gitleaks git . --no-banner --redact`,
+plus the identifier rules in `.gitleaks.toml`, run by `snuff`.
 
 ## Configuration
 

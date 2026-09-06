@@ -1,7 +1,8 @@
 import { scanDomain, type ScanOptions } from '../scanners/index.js';
 import { mapConcurrent } from '../concurrency.js';
 import { evaluateCheck, buildCheckGateOptions } from './check.js';
-import type { PeepConfig, ScanResult, OutputFormat } from '../types.js';
+import { rollupFindings } from '../findings.js';
+import type { PeepConfig, ScanResult, OutputFormat, Finding } from '../types.js';
 import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, classifyCheckFailure, type EmailAuthCheck } from '../utils.js';
 
 /**
@@ -65,6 +66,19 @@ export function formatRollupLine(e: FailureRollupEntry): string {
   return e.route
     ? `${e.route}: ${e.name} on ${e.count}/${e.totalDomains} domains`
     : `same check fails on ${e.count}/${e.totalDomains} domains: ${e.name}`;
+}
+
+/**
+ * Top-level JSON shape for `fleet`: additive `findings[]` — the fleet-rollup
+ * form of `rollupFindings()` — alongside the existing `results`/`check` keys,
+ * so a generic consumer reads one `findings[]` regardless of which command
+ * produced the JSON (see `scanEnvelope` in commands/scan.ts).
+ */
+export function fleetEnvelope(
+  results: ScanResult[],
+  check: { results: FleetCheckResult[]; rollup: FailureRollupEntry[] },
+): { results: ScanResult[]; check: { results: FleetCheckResult[]; rollup: FailureRollupEntry[] }; findings: Finding[] } {
+  return { results, check, findings: rollupFindings(results) };
 }
 
 /**
@@ -228,7 +242,7 @@ export async function cmdFleet(
       }
     }
   } else if (format === 'json') {
-    console.log(JSON.stringify({ results, check: { results: checkResults, rollup } }, null, 2));
+    console.log(JSON.stringify(fleetEnvelope(results, { results: checkResults, rollup }), null, 2));
   }
 
   return results;

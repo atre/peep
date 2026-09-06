@@ -271,6 +271,10 @@ function loadFile(filePath: string): DiffInput {
     // Single scan result
     return { scans: [parsed as ScanResult] };
   }
+  if (Array.isArray(parsed.results)) {
+    // scanEnvelope/fleetEnvelope: { results, findings } or { results, check, findings }
+    return { scans: parsed.results as ScanResult[] };
+  }
   if (parsed.findings && parsed.domains) {
     // Correlation report only
     return { correlation: parsed as CorrelationReport };

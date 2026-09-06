@@ -366,6 +366,10 @@ export interface Finding {
   detail?: string;
   /** Where to look — `peep scan <domain> --only security|seo|dns`. */
   hint?: string;
+  /** Set on a fleet-rollup finding (`rollupFindings`): how many domains share this id. */
+  count?: number;
+  /** Set on a fleet-rollup finding (`rollupFindings`): which domains share this id. */
+  domains?: string[];
 }
 
 export interface HreflangAlternate {

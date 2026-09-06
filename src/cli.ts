@@ -297,6 +297,8 @@ EXAMPLES
   peep check example.com --pages /de,/en --require-seo "Open Graph"  # per-route gate
   peep scan example.com --dns 1.1.1.1   # bypass a stale OS negative-cache entry
   peep scan https://pr-123.vercel.app --host example.com  # SNI/Host override
+
+Repo/diff scanning is out of scope — use the gitleaks secrets gate under snuff.
 `);
 }
 

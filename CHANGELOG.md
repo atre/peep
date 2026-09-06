@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+### Breaking
+- **`peep scan a b --json` (2+ domains) is now `{ results, findings }`, not a bare array** — `results` is the old array unchanged, `findings` is every result's `findings[]` concatenated, so a consumer reads one top-level `findings[]` regardless of domain count (one domain stays the bare report, which already has `findings[]`). `peep fleet --json`'s existing `{ results, check }` gains a `findings` key the same way (the fleet rollup — see Ergonomics). `peep diff` reads both new shapes via `results`.
+
 ### Ergonomics
+- **`findings[]` is now the complete picture, not a subset.** A scanner that couldn't run at all (timeout, thrown error) is now a `scan:<domain>/<scanner>` `crit` finding, first in the list, instead of silently shrinking the findings count — and `peep check` now fails on any real scanner failure, not just dns/http/tls (deliberate skips and the informational `pages` note are still not failures). Missing hardening headers are now `warn` (a default absent on ten fleet domains was never ten crits); `crit` stays for actively-wrong values (e.g. Referrer-Policy `unsafe-url`), HSTS missing on a host serving plain HTTP, and a new `sec:<domain>/tls-expiry` finding (`crit` ≤ 14 days, `warn` ≤ 30). Security/SEO *scores* are unaffected — only finding severity moved. `peep fleet --json`'s `findings[]` rolls an id shared by 2+ domains into one `sec:fleet/<check>` finding (`count`, `domains`, worst severity); a finding unique to one domain keeps its own id.
 - **`--pages all`** audits every HTML page the sitemap lists (sitemap index followed one level, first 5 child sitemaps), capped at 100 routes — `--pages-limit <n>` raises the cap. Works on `scan`, `check` (every route becomes a gate), `report`, `fleet`/`correlate`. No sitemap → root-only scan plus a `pages` entry in `errors[]` saying so. Per-page audits now run 8 at a time instead of all at once.
 
 ### Wrong or misleading output fixed
