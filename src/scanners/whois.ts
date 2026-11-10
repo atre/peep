@@ -19,6 +19,11 @@ const WHOIS_SERVERS: Record<string, string> = {
 // TLDs that use RDAP instead of WHOIS — bootstrap via rdap.org redirects to the right server
 const RDAP_BOOTSTRAP = 'https://rdap.org/domain/';
 
+// rdap.org answers 403 to a request without a recognisable User-Agent (Node's
+// fetch sends a bare "node"), which silently killed the whole RDAP fallback —
+// every RDAP-only TLD and every domain whose WHOIS answer carries no registrar.
+const RDAP_USER_AGENT = 'peep-rdap/1 (+https://github.com/atre/peep)';
+
 // TLDs known to have no WHOIS server (RDAP-only)
 const RDAP_ONLY_TLDS = new Set([
   'dev', 'app', 'page', 'new', 'day', 'how', 'soy', 'foo', 'zip', 'mov', 'nexus',
@@ -112,11 +117,12 @@ async function queryWhois(domain: string, server?: string): Promise<string> {
   return stdout;
 }
 
-async function queryRdap(baseUrl: string, domain: string): Promise<WhoisResult> {
+/** Exported for tests (`fetchImpl` is the seam — no network in the suite). */
+export async function queryRdap(baseUrl: string, domain: string, fetchImpl: typeof fetch = fetch): Promise<WhoisResult> {
   if (!VALID_DOMAIN_RE.test(domain)) throw new Error(`Invalid domain for RDAP: ${domain}`);
   const url = `${baseUrl}${encodeURIComponent(domain)}`;
-  const resp = await fetch(url, {
-    headers: { Accept: 'application/rdap+json' },
+  const resp = await fetchImpl(url, {
+    headers: { Accept: 'application/rdap+json', 'User-Agent': RDAP_USER_AGENT },
     redirect: 'follow',
     signal: AbortSignal.timeout(10000),
   });

@@ -174,6 +174,10 @@ FLAGS
   --pages all             Every HTML page the sitemap lists (index followed one level),
                           audited like explicit routes; capped at 100.
   --pages-limit <n>       Raise the --pages all cap (default 100).
+                          Pass --pages to report/correlate/fleet as well: without
+                          it they correlate homepage markup only, so an identifier
+                          that lives on a subpage (a form or booking id on /contact)
+                          is never compared across domains.
   -v                     Verbose output (show scanner timing, raw data,
                           hash values in correlation findings, and — on
                           fleet — full per-domain deploy-gate failures below
@@ -285,6 +289,7 @@ EXAMPLES
   peep correlate -v
   peep classify --format json
   peep report --out audit.json
+  peep report --pages 5 --out audit.json   # correlate subpage identifiers too
   peep diff audit-2026-01.json audit-2026-02.json
   peep check example.com --cluster clean
   peep check example.com --min-score 70

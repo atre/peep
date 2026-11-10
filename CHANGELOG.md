@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-11-10
+
+Findings contract round plus `--pages all`. JSON consumers: the two envelope changes under Breaking and Ergonomics take effect with this version — the README "JSON output" section now says since when each shape holds.
 
 ### Breaking
 - **`peep scan a b --json` (2+ domains) is now `{ results, findings }`, not a bare array** — `results` is the old array unchanged, `findings` is every result's `findings[]` concatenated, so a consumer reads one top-level `findings[]` regardless of domain count (one domain stays the bare report, which already has `findings[]`). `peep fleet --json`'s existing `{ results, check }` gains a `findings` key the same way (the fleet rollup — see Ergonomics). `peep diff` reads both new shapes via `results`.
@@ -15,6 +17,11 @@
 - **Auth-gated hosts (Cloudflare Access) are flagged instead of mis-graded** — a host whose every path 302s to the IdP login page previously produced ~16 artifact findings scored against the login page itself. New `http.authGate` field + `[AUTH-GATED]` flag; `findings[]` collapses to a single `sec:<domain>/auth-gated` warn; `--brief` replaces SEO/security detail lines with one "target requires authentication" line; `check` fails distinctly and skips the noindex/security/SEO/content gates. DNS-based email-auth checks still run (a gated *subdomain* without records of its own is judged against the organizational domain's DMARC — next entry).
 - **Subdomains inherit the organizational domain's DMARC** — RFC 7489 §6.6.3: with no `_dmarc.<host>` record, receivers apply the org domain's `sp=` (default `p=`). The `dns` scanner now also queries `_dmarc.<org-domain>` for subdomain targets (`dns.dmarcOrg`); an enforcing inherited policy renders as `i DMARC: inherited from <org> sp=reject` (new `info` rating — no finding, passes `--require-email-auth`, excluded from `fleet`'s spoofable list), `sp=none` stays a warning, no org record stays "missing". A subdomain with no MX under an enforcing org policy reports *SPF* as info too. Field case 2026-08-30: a Cloudflare-Access-gated `staging.` host reported SPF+DMARC missing (crit ×2) purely because it publishes nothing of its own. Org domain = last two labels plus a short multi-part-suffix list (`co.uk`, `org.uk`, `com.au`, `co.jp`, `com.br`, `co.nz`) — no PSL dependency.
 - **Fleet rollup key** joins route and check name with a NUL separator written as the `\0` escape (the source previously held a raw NUL byte, which made `fleet.ts` diff as binary), so an unrecognized failure reading `<route> <name>` can never merge with a real route-scoped check.
+- **WHOIS no longer comes back empty for every domain that needs the RDAP fallback** — the RDAP bootstrap answers 403 to a request without a recognisable `User-Agent`, and the lookup sent none, so RDAP-only TLDs (`.dev`, `.app`, …) and domains whose WHOIS answer has no registrar (IANA-reserved names) reported `whois: null` with a `scan:<domain>/whois` crit — and no `whois.expiresIn`. The RDAP request now identifies itself.
+
+### Docs
+- **README "JSON output" names the version each envelope took its current shape** (`scan` one domain: 0.3.0; `scan` 2+ domains and `fleet`: 0.5.0), so a consumer can tell the shapes apart by `peep --version`.
+- **`--pages` on `report`/`correlate`/`fleet`** — help and README now say that without it correlation sees homepage markup only; a subpage-only identifier is never compared across domains.
 
 ## 0.4.0 — 2026-08-18
 

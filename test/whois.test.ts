@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { whoisStatusLine } from '../src/commands/scan.js';
-import { withExpiresIn } from '../src/scanners/whois.js';
+import { queryRdap, withExpiresIn } from '../src/scanners/whois.js';
 import type { ScanResult, WhoisResult } from '../src/types.js';
 
 function whois(over: Partial<WhoisResult> = {}): WhoisResult {
@@ -72,4 +72,39 @@ test('withExpiresIn: past date → negative day count (expired)', () => {
   const past = new Date(Date.now() - 5 * 86_400_000).toISOString();
   const r = withExpiresIn(whois({ expiryDate: past }));
   assert.ok(r.expiresIn != null && r.expiresIn < 0, `expected negative, got ${r.expiresIn}`);
+});
+
+// ── RDAP fallback ──
+
+/** Stands in for the RDAP bootstrap: 403 without a User-Agent (what the real
+ *  one does to a bare Node fetch), an RDAP record with one. */
+function rdapFetch(expiry: string): { calls: number; impl: typeof fetch } {
+  const state = { calls: 0, impl: (async (_url: unknown, init?: RequestInit) => {
+    state.calls++;
+    const ua = new Headers(init?.headers).get('user-agent');
+    if (!ua) return new Response('forbidden', { status: 403 });
+    return new Response(JSON.stringify({
+      entities: [{ roles: ['registrar'], handle: '376', vcardArray: ['vcard', [['fn', {}, 'text', 'Example Registrar']]] }],
+      events: [
+        { eventAction: 'registration', eventDate: '1995-08-14T04:00:00Z' },
+        { eventAction: 'expiration', eventDate: expiry },
+      ],
+    }), { status: 200, headers: { 'content-type': 'application/rdap+json' } });
+  }) as typeof fetch };
+  return state;
+}
+
+test('queryRdap sends a User-Agent, so the bootstrap answers and expiresIn is a number', async () => {
+  const expiry = new Date(Date.now() + 30 * 86_400_000 + 3_600_000).toISOString();
+  const f = rdapFetch(expiry);
+  const r = withExpiresIn(await queryRdap('https://rdap.invalid/domain/', 'example.com', f.impl));
+  assert.equal(f.calls, 1);
+  assert.equal(r.registrar, 'Example Registrar');
+  assert.equal(r.expiryDate, expiry);
+  assert.equal(r.expiresIn, 30);
+});
+
+test('queryRdap: a non-2xx answer throws with the status', async () => {
+  const impl = (async () => new Response('', { status: 403 })) as typeof fetch;
+  await assert.rejects(queryRdap('https://rdap.invalid/domain/', 'example.com', impl), /RDAP query failed: 403/);
 });

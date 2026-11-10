@@ -149,6 +149,8 @@ peep check example.com --cluster clean
 | `--skip-content-hash` | | Skip CSS/JS content hashing — fingerprint by URL only (overrides the default) |
 | `--pages <n\|routes>` | | Number: fetch top N sitemap pages, following one level of sitemap index (catches form/booking endpoints on subpages). Routes: comma-separated paths (e.g. `/de,/fr`) get a per-page SEO/hreflang audit (score plus the failing checks under each route, also in JSON as `pageAudits[].seoIssues`) — for i18n routes a homepage scan can't reach. Works on `scan`, `report` and `check` (where each route becomes a gate). `all`: every HTML page the sitemap lists (index followed one level), audited like explicit routes, capped at 100 — no sitemap → root only plus a `pages` entry in `errors[]` |
 | `--pages-limit <n>` | | Raise the `--pages all` cap (default 100) |
+
+> **`--pages` is per invocation.** `report`, `correlate` and `fleet` without `--pages` correlate homepage markup only — an identifier that lives on a subpage (a form or booking id on `/contact`) is never compared across domains, even if an earlier `scan --pages` saw it. Pass it to them too: `peep report --pages 5`.
 | | `-v` | Verbose output (scanner timing + raw data sections) |
 | | `-q` | Quiet output (suppress per-domain lines, show summary only) |
 | `--brief` | | Red-only output for gates/hooks: ≤ 10 lines per domain — missing/bad checks, HTTP errors, NOINDEX, scan errors; no good/warning lines. Implies `-q`. Works on `scan`, `check`, `fleet` |
@@ -437,14 +439,17 @@ security headers are `crit` unless the header is merely `missing` (then
 certificate expiring within 30 days, which are `crit` regardless:
 
 - `peep scan <domain> -j` (one domain) — the report itself; `findings[]` is
-  a field on it, same as any other `ScanResult` field.
+  a field on it, same as any other `ScanResult` field. Shape since 0.3.0.
 - `peep scan <domain1> <domain2> ... -j` (two or more) — `{ results, findings }`:
   `results` is the array of per-domain reports, `findings` is every result's
   `findings[]` concatenated, so a consumer reads one top-level array either way.
+  Shape since 0.5.0 (0.4.0 and earlier: a bare array of reports).
 - `peep fleet -j` — `{ results, check, findings }`: `results`/`check` as
   before, `findings` is the fleet rollup — an id shared by 2+ domains folds
   into one `sec:fleet/<check>` finding (`count`, `domains`, worst severity
   of the members); a finding unique to one domain stays under its own id.
+  Shape since 0.5.0 (0.4.0: `{ results, check }`; 0.3.0 and earlier: a bare
+  array of reports).
 
 One real record (`peep scan example.com --json | jq '.findings[] | select(.id | startswith("sec:"))' | head -1`):
 
