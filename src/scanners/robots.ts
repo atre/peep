@@ -1,10 +1,32 @@
 import { origin, shortHash } from '../utils.js';
 import type { RobotsResult, ScanningConfig, RobotsTxtSummary, SecurityTxtSummary, HumansTxtSummary } from '../types.js';
 import { readCapped } from '../fetch-guard.js';
+import { asHttpTimeout, HTTP_FALLBACK_TIMEOUT_CAP_MS } from './http.js';
 
 const AFFILIATE_REDIRECT_PATHS = ['/go/', '/out/', '/redirect/', '/aff/', '/refer/'];
 
+/** What a robots/sitemap/security.txt probe established: `found`, `absent` (the site
+ *  answered 404/410, or 2xx with an HTML page instead of the file), or `unknown`
+ *  (network error, timeout, abort, 5xx, or any other non-2xx such as 403/429). Only `absent` may be
+ *  reported as missing — an unreachable site proves nothing about its files. */
+export type ProbeState = 'found' | 'absent' | 'unknown';
+
+export interface RobotsScan {
+  result: RobotsResult;
+  robotsTxt: ProbeState;
+  sitemap: ProbeState;
+  /** /.well-known/security.txt — `unknown` means the security scanner must not judge it. */
+  securityTxt: ProbeState;
+}
+
 export async function scanRobots(domain: string, config: ScanningConfig): Promise<RobotsResult> {
+  return (await scanRobotsDetailed(domain, config)).result;
+}
+
+/** scanRobots plus whether each file was really absent or just not reachable.
+ *  The states stay out of RobotsResult; it only gains the optional `fetchFailed`
+ *  path list, so the scan JSON of a reachable site is unchanged. */
+export async function scanRobotsDetailed(domain: string, config: ScanningConfig): Promise<RobotsScan> {
   const result: RobotsResult = {
     robotsTxt: null,
     robotsTxtHash: null,
@@ -18,18 +40,25 @@ export async function scanRobots(domain: string, config: ScanningConfig): Promis
     humansTxt: null,
   };
 
-  const fetchFile = async (path: string): Promise<string | null> => {
+  // Paths whose fetch failed (vs answered-without-the-file) — see ProbeState.
+  const failed = new Set<string>();
+  // Subset of `failed` that hung until the timeout (vs refused / 5xx …).
+  const timedOut = new Set<string>();
+  const fetchFile = async (path: string, timeoutMs = config.timeout): Promise<string | null> => {
     try {
       const resp = await fetch(`${origin(domain, config.scheme)}${path}`, {
-        signal: AbortSignal.timeout(config.timeout),
+        signal: AbortSignal.timeout(timeoutMs),
         headers: { 'User-Agent': config.userAgent },
       });
-      if (!resp.ok) return null;
+      // Only 404/410 say "no such file"; 401/403/429/5xx … say nothing about it.
+      if (!resp.ok) { if (resp.status !== 404 && resp.status !== 410) failed.add(path); return null; }
       const text = await readCapped(resp);
       // Guard against HTML error pages
       if (text.trimStart().startsWith('<!') || text.trimStart().startsWith('<html')) return null;
       return text;
-    } catch {
+    } catch (e) {
+      failed.add(path);
+      if (asHttpTimeout(e, path, timeoutMs)) timedOut.add(path);
       return null;
     }
   };
@@ -65,7 +94,9 @@ export async function scanRobots(domain: string, config: ScanningConfig): Promis
   }
 
   // Fetch and hash the first sitemap for structural comparison
+  let sitemap: ProbeState;
   if (result.sitemapUrls.length > 0) {
+    sitemap = 'found';
     try {
       const sitemapContent = await fetchFile(new URL(result.sitemapUrls[0]).pathname);
       if (sitemapContent) {
@@ -79,9 +110,11 @@ export async function scanRobots(domain: string, config: ScanningConfig): Promis
       // Sitemap fetch/parse failed — non-fatal
     }
   } else {
-    // No sitemap in robots.txt — try default /sitemap.xml
+    // No sitemap in robots.txt — try default /sitemap.xml. When robots.txt hung,
+    // this second, sequential wait is capped like the http fallback.
+    const sitemapTimeout = timedOut.has('/robots.txt') ? Math.min(HTTP_FALLBACK_TIMEOUT_CAP_MS, config.timeout) : config.timeout;
     try {
-      const sitemapContent = await fetchFile('/sitemap.xml');
+      const sitemapContent = await fetchFile('/sitemap.xml', sitemapTimeout);
       if (sitemapContent) {
         result.sitemapUrls.push(`${origin(domain, config.scheme)}/sitemap.xml`);
         const normalized = sitemapContent
@@ -92,7 +125,12 @@ export async function scanRobots(domain: string, config: ScanningConfig): Promis
     } catch {
       // No sitemap — that's fine
     }
+    // Found at /sitemap.xml → found. Otherwise absent only when both answers were
+    // definitive: an unreachable robots.txt may well have named a sitemap.
+    sitemap = result.sitemapUrls.length > 0 ? 'found'
+      : failed.has('/robots.txt') || failed.has('/sitemap.xml') ? 'unknown' : 'absent';
   }
+  const robotsTxt: ProbeState = robots ? 'found' : failed.has('/robots.txt') ? 'unknown' : 'absent';
 
   if (ads) {
     result.adsTxt = ads;
@@ -118,7 +156,13 @@ export async function scanRobots(domain: string, config: ScanningConfig): Promis
   if (security) result.securityTxtSummary = summarizeSecurityTxt(security);
   if (humans) result.humansTxtSummary = summarizeHumansTxt(humans);
 
-  return result;
+  const securityTxt: ProbeState = security ? 'found' : failed.has('/.well-known/security.txt') ? 'unknown' : 'absent';
+
+  // The one probe fact RobotsResult carries: which fetches failed, so the text
+  // report and JSON readers can tell "unknown" from "absent".
+  if (failed.size > 0) result.fetchFailed = [...failed].sort();
+
+  return { result, robotsTxt, sitemap, securityTxt };
 }
 
 /** Key facts of a robots.txt: which agents are fully blocked, what paths are disallowed. */

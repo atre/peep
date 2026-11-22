@@ -11,7 +11,7 @@ test('defaults applied when no file', () => {
   assert.equal(c.thresholds.adultScore, 30);
   assert.equal(c.thresholds.correlationWarning, 40);
   assert.equal(c.scanning.concurrency, 5);
-  assert.equal(c.scanning.timeout, 15000);
+  assert.equal(c.scanning.timeout, 25000);
   assert.deepEqual(c.fleet.domains, []);
 });
 

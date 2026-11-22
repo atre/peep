@@ -24,6 +24,13 @@
 - A missing CAA record prints `CAA: none — any CA may issue certificates for this domain`.
 - WHOIS queries the registrable domain for `www.`/subdomain targets, and an empty `refer:` no longer reads the next line as the server.
 - `--pages` route blocks print the hreflang hint once.
+- An unreachable site no longer reports robots.txt or the sitemap as missing: only a 404/410 answer counts as absent; a failed fetch (network error, timeout, 5xx, 403/429) leaves the check not evaluated. The text report prints such a file as `unknown (fetch failed)` instead of `absent`, and JSON lists the failed paths in `robots.fetchFailed`. The SEO score then covers the evaluated checks only, so `--min-seo` is judged on a partial score; name the files in `--require-seo` to fail on a failed fetch.
+- A null-sender domain (SPF `v=spf1 -all` + DMARC `p=reject`) reports a DKIM miss as info instead of a warning.
+- A failed fetch of `/.well-known/security.txt` (timeout, network error, 403/429/5xx) no longer reports "No security.txt"; the check is skipped and not scored. A 404/410 still reports it missing.
+- `--require-seo "robots.txt,Sitemap"` fails when the file's fetch failed (the check was not evaluated) instead of passing, and `--require-security-txt` says when the miss is a failed fetch rather than a 404.
+- A failed scanner is one crit finding (`scan:<domain>/<scanner>`), no longer doubled by a `check:<domain>/critical-scanner-error-<scanner>` twin on `fleet -j` / `check -j`; the gate still fails and lists it in `failures[]`.
+- A missing robots.txt or sitemap is a `warn` finding, not `crit`, both site-level and per `--pages` route (`seo:<domain>/robots-txt@<route>`); SEO scores and `peep check` are unchanged.
+- Default `scanning.timeout` is 25 s (was 15 s), so a CDN's own 522 for a dead origin shows as that status. Timeout errors name the duration (`request timed out after 25s`) and add `TLS handshake OK, no HTTP response` when TLS to the same host succeeded; the `http://` fallback after an https timeout waits at most 10 s.
 
 ### Ergonomics
 

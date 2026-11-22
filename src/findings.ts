@@ -8,11 +8,25 @@ function slug(name: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
-/** missing/bad → crit (would fail `peep check`); warning → warn; good → no finding. */
+/** missing/bad → crit; warning → warn; anything else (good, info) → no finding.
+ *  Independent of the deploy gate: `peep check` fails on SEO checks only via
+ *  --min-seo / --require-seo, and on email auth per its own rules. */
 function severityFor(rating: string): 'crit' | 'warn' | null {
   if (rating === 'missing' || rating === 'bad') return 'crit';
   if (rating === 'warning') return 'warn';
   return null;
+}
+
+/** SEO checks whose absence is warn, not crit: a site without robots.txt or a
+ *  sitemap is neither exploitable nor actively wrong (same reasoning as missing
+ *  hardening headers). Names as emitted by scanSeo. */
+const SEO_MISSING_IS_WARN = new Set(['robots.txt', 'Sitemap']);
+
+/** SEO finding severity (site-level and per-page `@<route>` alike): severityFor,
+ *  except a `missing` robots.txt / Sitemap is warn. */
+function seoSeverityFor(name: string, rating: string): 'crit' | 'warn' | null {
+  if (rating === 'missing' && SEO_MISSING_IS_WARN.has(name)) return 'warn';
+  return severityFor(rating);
 }
 
 /** Scan target to print in `peep scan …` hints: keeps an explicit http:// scheme. */
@@ -20,17 +34,27 @@ export function hintTarget(result: Pick<ScanResult, 'domain' | 'url'>): string {
   return isExplicitHttpTarget(result) ? `http://${result.domain}` : result.domain;
 }
 
-/** Deploy-gate failures (`peep check` / `fleet`) as crit `check:<domain>/<rule>` findings. */
-export function checkFindings(result: Pick<ScanResult, 'domain' | 'url'>, failures: string[]): Finding[] {
-  return failures.map((f) => {
+/**
+ * Deploy-gate failures (`peep check` / `fleet`) as crit `check:<domain>/<rule>` findings,
+ * one per failure — with one narrow exception: a `Critical scanner error [<scanner>]`
+ * failure is skipped when `result.findings` already holds `scan:<domain>/<scanner>`
+ * for the same failed scanner (toFindings emits it). One failed scanner is one crit,
+ * not two; the gate verdict and `failures[]` are unchanged. Every caller that
+ * attaches gate findings goes through here, so the rule lives in one place.
+ */
+export function checkFindings(result: Pick<ScanResult, 'domain' | 'url' | 'findings'>, failures: string[]): Finding[] {
+  const existing = new Set((result.findings ?? []).map((f) => f.id));
+  return failures.flatMap((f) => {
+    const scanner = /^Critical scanner error \[(\w+)\]:/.exec(f)?.[1];
+    if (scanner && existing.has(`scan:${result.domain}/${scanner}`)) return [];
     const { route, name } = classifyCheckFailure(f);
-    return {
+    return [{
       id: `check:${result.domain}/${slug(route ? `${name} ${route}` : name)}`,
       scope: 'site' as const,
       severity: 'crit' as const,
       title: f,
       hint: `peep check ${hintTarget(result)}`,
-    };
+    }];
   });
 }
 
@@ -123,7 +147,7 @@ export function toFindings(result: ScanResult): Finding[] {
   }
 
   for (const ch of gate ? [] : (result.seo?.checks ?? [])) {
-    const severity = severityFor(ch.rating);
+    const severity = seoSeverityFor(ch.name, ch.rating);
     if (!severity) continue;
     findings.push({
       id: `seo:${domain}/${slug(ch.name)}`,
@@ -138,7 +162,7 @@ export function toFindings(result: ScanResult): Finding[] {
   for (const p of gate ? [] : (result.pageAudits ?? [])) {
     if (!p.ok) continue;
     for (const ch of p.seoIssues ?? []) {
-      const severity = severityFor(ch.rating);
+      const severity = seoSeverityFor(ch.name, ch.rating);
       if (!severity) continue;
       findings.push({
         id: `seo:${domain}/${slug(ch.name)}@${p.route}`,

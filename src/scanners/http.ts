@@ -35,14 +35,60 @@ export function buildRequestHeaders(config: ScanningConfig): Record<string, stri
  * `servername`. The `url` connected to is always the literal one passed in —
  * only what's presented as Host/SNI changes.
  */
-function doFetch(url: string, config: ScanningConfig, signal: AbortSignal): Promise<Response> {
+async function doFetch(url: string, config: ScanningConfig, timeoutMs: number): Promise<Response> {
   if (!config.hostOverride) {
-    return fetch(url, { headers: buildRequestHeaders(config), redirect: 'manual', signal });
+    try {
+      return await fetch(url, { headers: buildRequestHeaders(config), redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+    } catch (e) {
+      throw asHttpTimeout(e, url, timeoutMs) ?? e;
+    }
   }
-  return rawFetchWithHostOverride(url, config);
+  return rawFetchWithHostOverride(url, config, timeoutMs);
 }
 
-function rawFetchWithHostOverride(url: string, config: ScanningConfig): Promise<Response> {
+/** Cap for the http:// fallback (and any later hop) once the https attempt timed
+ *  out: a host that hung on https rarely answers on http, so the second wait is
+ *  kept short — worst case ≈ timeout + 10 s instead of 2 × timeout. */
+export const HTTP_FALLBACK_TIMEOUT_CAP_MS = 10_000;
+
+/** `25000` → `25s`, `150` → `0.15s`. */
+export function formatSeconds(ms: number): string {
+  return `${Number((ms / 1000).toFixed(3))}s`;
+}
+
+/** An HTTP request that got no answer in time. `url` is the request that hung. */
+export class HttpTimeoutError extends Error {
+  override name = 'TimeoutError';
+  readonly url: string;
+  constructor(message: string, url: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.url = url;
+  }
+}
+
+/** The error as an HttpTimeoutError when it is a timeout — our own
+ *  AbortSignal.timeout (`timeoutMs`), or fetch's built-in connect timeout
+ *  (undici, its own duration) — else null (refused, TLS, DNS …). */
+export function asHttpTimeout(e: unknown, url: string, timeoutMs: number): HttpTimeoutError | null {
+  if (e instanceof HttpTimeoutError) return e;
+  const err = e as { name?: string; cause?: { code?: string; message?: string } } | null;
+  if (err?.name === 'TimeoutError') {
+    return new HttpTimeoutError(`request timed out after ${formatSeconds(timeoutMs)}`, url, { cause: e });
+  }
+  if (err?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT') {
+    const ms = /timeout:\s*(\d+)\s*ms/i.exec(err.cause.message ?? '')?.[1];
+    const msg = ms ? `connect timed out after ${formatSeconds(Number(ms))}` : 'connect timed out (fetch connect timeout)';
+    return new HttpTimeoutError(msg, url, { cause: e });
+  }
+  return null;
+}
+
+/** Timeout for the http:// fallback after the https attempt failed with `firstError`. */
+export function fallbackTimeoutMs(timeoutMs: number, firstError: unknown): number {
+  return firstError instanceof HttpTimeoutError ? Math.min(HTTP_FALLBACK_TIMEOUT_CAP_MS, timeoutMs) : timeoutMs;
+}
+
+function rawFetchWithHostOverride(url: string, config: ScanningConfig, timeoutMs: number): Promise<Response> {
   const target = new NodeURL(url);
   const isHttps = target.protocol === 'https:';
   const client = isHttps ? https : http;
@@ -56,7 +102,7 @@ function rawFetchWithHostOverride(url: string, config: ScanningConfig): Promise<
         path: `${target.pathname}${target.search}`,
         method: 'GET',
         headers,
-        timeout: config.timeout,
+        timeout: timeoutMs,
         ...(isHttps ? { servername: config.hostOverride, rejectUnauthorized: false } : {}),
       },
       (res) => {
@@ -79,7 +125,7 @@ function rawFetchWithHostOverride(url: string, config: ScanningConfig): Promise<
       },
     );
     req.on('error', reject);
-    req.on('timeout', () => req.destroy(new Error('request timed out')));
+    req.on('timeout', () => req.destroy(new HttpTimeoutError(`request timed out after ${formatSeconds(timeoutMs)}`, url)));
     req.end();
   });
 }
@@ -138,9 +184,12 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
   // below reassigns `response` without ever updating `currentUrl`.
   let finalRequestUrl = currentUrl;
 
+  // Lowered once the https attempt timed out (see HTTP_FALLBACK_TIMEOUT_CAP_MS),
+  // so an http → https redirect back to the hung host can't wait the full timeout again.
+  let hopTimeoutMs = config.timeout;
   for (let hop = 0; hop < 10; hop++) {
     try {
-      const res = await doFetch(currentUrl, config, AbortSignal.timeout(config.timeout));
+      const res = await doFetch(currentUrl, config, hopTimeoutMs);
 
       // 3xx redirect — follow manually
       if (res.status >= 300 && res.status < 400) {
@@ -165,9 +214,10 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
       // Try HTTP fallback on first attempt if HTTPS failed
       // (moot when the scan already started on http — currentUrl guard)
       if (hop === 0 && currentUrl.startsWith('https://')) {
+        hopTimeoutMs = fallbackTimeoutMs(config.timeout, e);
         try {
           const httpUrl = `http://${domain}`;
-          const res = await doFetch(httpUrl, config, AbortSignal.timeout(config.timeout));
+          const res = await doFetch(httpUrl, config, hopTimeoutMs);
 
           if (res.status >= 300 && res.status < 400) {
             const location = res.headers.get('location');

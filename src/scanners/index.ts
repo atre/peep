@@ -1,12 +1,12 @@
 import { readCapped } from '../fetch-guard.js';
 import { scanDns } from './dns.js';
-import { scanHttp, buildRequestHeaders } from './http.js';
+import { scanHttp, buildRequestHeaders, HttpTimeoutError } from './http.js';
 import { scanTls } from './tls.js';
 import { scanWhois } from './whois.js';
 import { scanHtml } from './html.js';
 import { scanAnalytics, mergeAnalytics } from './analytics.js';
 import { scanAssets } from './assets.js';
-import { scanRobots } from './robots.js';
+import { scanRobotsDetailed } from './robots.js';
 import { scanContent } from './content.js';
 import { scanSecurity, annotateHostDefaults } from './security.js';
 import { scanSeo } from './seo.js';
@@ -73,6 +73,21 @@ export function expandScanners(only: string[]): string[] {
   return [...out];
 }
 
+/** Suffix for an http timeout when the TLS scanner completed a handshake with
+ *  the same https host:port in this scan — the host is up at the TLS layer but
+ *  never answered HTTP. '' when TLS failed/didn't run or the request that hung
+ *  was on another host or scheme (e.g. after a redirect). */
+export function tlsHandshakeNote(timedOutUrl: string, domain: string, tlsOk: boolean): string {
+  if (!tlsOk) return '';
+  try {
+    const hung = new URL(timedOutUrl);
+    if (hung.protocol !== 'https:' || hung.host !== new URL(`https://${domain}`).host) return '';
+  } catch {
+    return '';
+  }
+  return ' — TLS handshake OK, no HTTP response';
+}
+
 export async function scanDomain(domain: string, opts: ScanOptions): Promise<ScanResult> {
   const start = Date.now();
   const result: ScanResult = {
@@ -117,6 +132,8 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   }
 
   const needsHttp = should('http') || should('html') || should('analytics') || should('assets') || should('content') || should('security') || should('tech');
+  // Set when the http scan failed by timing out; read after phase 1 (TLS runs in parallel).
+  const httpTimeout: { error: HttpTimeoutError | null } = { error: null };
   if (needsHttp) {
     phase1.push(
       scanHttp(domain, opts.config)
@@ -126,7 +143,10 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
           xRobotsTag = httpResult.xRobotsTag;
           htmlBody = body;
         })
-        .catch((e) => { result.errors.push({ scanner: 'http', error: (e as Error).message }); }),
+        .catch((e) => {
+          if (e instanceof HttpTimeoutError) httpTimeout.error = e;
+          result.errors.push({ scanner: 'http', error: (e as Error).message });
+        }),
     );
   }
 
@@ -165,10 +185,19 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
     }
   }
 
+  // Fetch-failed (not absent) robots.txt / sitemap: SEO omits those checks.
+  const robotsUnknown = { robotsTxtUnknown: false, sitemapUnknown: false };
+  // Same for security.txt: a failed fetch is not "no security.txt".
+  const securityTxtProbe = { unknown: false };
   if (should('robots')) {
     phase1.push(
-      scanRobots(domain, opts.config)
-        .then((r) => { result.robots = r; })
+      scanRobotsDetailed(domain, opts.config)
+        .then((r) => {
+          result.robots = r.result;
+          robotsUnknown.robotsTxtUnknown = r.robotsTxt === 'unknown';
+          robotsUnknown.sitemapUnknown = r.sitemap === 'unknown';
+          securityTxtProbe.unknown = r.securityTxt === 'unknown';
+        })
         .catch((e) => { result.errors.push({ scanner: 'robots', error: (e as Error).message }); }),
     );
   }
@@ -178,6 +207,12 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   }
 
   await Promise.all(phase1);
+
+  if (httpTimeout.error) {
+    const note = tlsHandshakeNote(httpTimeout.error.url, domain, result.tls != null);
+    const entry = note ? result.errors.find((e) => e.scanner === 'http') : undefined;
+    if (entry) entry.error += note;
+  }
 
   // Phase 2: HTML-dependent scans (reuse body from HTTP scanner)
   if (htmlBody) {
@@ -206,7 +241,8 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   if (should('security') && httpHeaders) {
     try {
       result.security = scanSecurity(httpHeaders, {
-        hasSecurityTxt: result.robots != null ? result.robots.securityTxt != null : undefined,
+        // undefined = not judged: robots scanner didn't run, or the fetch failed.
+        hasSecurityTxt: result.robots != null && !securityTxtProbe.unknown ? result.robots.securityTxt != null : undefined,
         commentCount: result.html?.comments.length ?? 0,
         scriptSources: result.html?.scriptSources ?? [],
         domain,
@@ -236,6 +272,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
         // stayed true even when the HTTP fetch it depends on had errored).
         htmlScanned: result.html != null,
         robotsScanned: result.robots != null,
+        ...robotsUnknown,
         noindex: result.isNoindex,
       });
     }
@@ -294,7 +331,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   if (pageRoutes.length) {
     try {
       const siteHreflang = [...new Set((htmlBody ? extractHreflang(htmlBody) : []).map((h) => h.lang))];
-      const { audits, analytics: pageAnalytics } = await auditPages(domain, pageRoutes, result.robots, opts.config, result.analytics != null, siteHreflang, opts.expectHreflang ?? []);
+      const { audits, analytics: pageAnalytics } = await auditPages(domain, pageRoutes, result.robots, opts.config, result.analytics != null, siteHreflang, opts.expectHreflang ?? [], robotsUnknown);
       result.pageAudits = audits;
       if (result.analytics) for (const a of pageAnalytics) mergeAnalytics(result.analytics, a);
       if (result.html) {
@@ -354,6 +391,7 @@ async function auditPages(
   wantAnalytics = true,
   siteHreflang: string[] = [],
   expectHreflang: Array<{ glob: string; value: 'none' }> = [],
+  robotsUnknown: { robotsTxtUnknown: boolean; sitemapUnknown: boolean } = { robotsTxtUnknown: false, sitemapUnknown: false },
 ): Promise<{ audits: PageAudit[]; analytics: AnalyticsResult[] }> {
   const analytics: AnalyticsResult[] = [];
   const audits = await mapConcurrent(routes, PAGE_AUDIT_CONCURRENCY, async (route) => {
@@ -385,6 +423,7 @@ async function auditPages(
         finalScheme: (resp.url || url).startsWith('http://') ? 'http' : 'https',
         htmlScanned: true,
         robotsScanned: robots != null,
+        ...robotsUnknown,
         noindex: isNoindex,
         hreflangExpectedNone: expectHreflang.some((e) => routeMatchesGlob(route, e.glob)),
         route,

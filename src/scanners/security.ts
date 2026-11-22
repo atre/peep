@@ -157,7 +157,8 @@ export function scanSecurity(
   }
 
   // security.txt presence is a best-practice indicator (+5 bonus points)
-  // Only scored when robots scanner actually ran (hasSecurityTxt is boolean, not undefined)
+  // Only scored when the robots scanner ran and the security.txt fetch got a
+  // definitive answer (hasSecurityTxt is boolean, not undefined)
   if (opts?.hasSecurityTxt != null) {
     const secTxtWeight = 5;
     maxPoints += secTxtWeight;

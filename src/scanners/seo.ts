@@ -17,6 +17,10 @@ interface SeoInput {
   htmlScanned?: boolean;
   /** Whether the robots scanner actually ran (gates robots.txt + sitemap checks). */
   robotsScanned?: boolean;
+  /** The robots.txt / sitemap fetch failed (network error, timeout, 5xx) — the
+   *  check is not evaluated (omitted), never reported as missing. */
+  robotsTxtUnknown?: boolean;
+  sitemapUnknown?: boolean;
   /** Scheme of the final observed response ('http' when the site was actually
    *  served over plain HTTP — via explicit http:// target or https→http fallback). */
   finalScheme?: 'https' | 'http';
@@ -219,21 +223,23 @@ export function scanSeo(input: SeoInput): SeoResult {
   if (robotsScanned) {
     // ── Robots.txt ──
     const robotsWeight = 5;
-    maxPoints += robotsWeight;
     if (robots?.robotsTxt) {
+      maxPoints += robotsWeight;
       points += robotsWeight;
       checks.push({ name: 'robots.txt', present: true, value: 'present', rating: 'good', detail: 'robots.txt found' });
-    } else {
+    } else if (!input.robotsTxtUnknown) {
+      maxPoints += robotsWeight;
       checks.push({ name: 'robots.txt', present: false, value: null, rating: 'missing', detail: 'No robots.txt — crawlers have no directives' });
     }
 
     // ── Sitemap ──
     const sitemapWeight = 10;
-    maxPoints += sitemapWeight;
     if (robots?.sitemapUrls?.length) {
+      maxPoints += sitemapWeight;
       points += sitemapWeight;
       checks.push({ name: 'Sitemap', present: true, value: `${robots.sitemapUrls.length} URL(s)`, rating: 'good', detail: `Sitemap: ${robots.sitemapUrls[0]}` });
-    } else {
+    } else if (!input.sitemapUnknown) {
+      maxPoints += sitemapWeight;
       checks.push({ name: 'Sitemap', present: false, value: null, rating: 'missing', detail: 'No sitemap referenced in robots.txt — slower crawl discovery' });
     }
   }

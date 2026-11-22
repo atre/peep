@@ -283,7 +283,7 @@ CONFIG (.peeprc)
     },
     "scanning": {
       "concurrency": 5,
-      "timeout": 15000,
+      "timeout": 25000,
       "whoisEnabled": true
     }
   }

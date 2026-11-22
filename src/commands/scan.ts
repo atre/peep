@@ -5,6 +5,7 @@ import type {
   PeepConfig,
   ScanResult,
   OutputFormat,
+  RobotsResult,
   RobotsTxtSummary,
   SecurityTxtSummary,
   SeoResult,
@@ -29,6 +30,18 @@ import {
   EXPLICIT_HTTP_TARGET_SKIP_REASON,
   realErrors,
 } from '../utils.js';
+
+/** Text state of a well-known file: `present`, `absent` (the site answered
+ *  without it) or `unknown (fetch failed)` — a failed fetch proves nothing
+ *  about the file, so it must not read as absent. */
+export function wellKnownState(
+  robots: Pick<RobotsResult, 'fetchFailed'>,
+  path: string,
+  present: boolean,
+): 'present' | 'absent' | 'unknown (fetch failed)' {
+  if (present) return 'present';
+  return robots.fetchFailed?.includes(path) ? 'unknown (fetch failed)' : 'absent';
+}
 
 /** Explains an empty DNS section for IP-literal targets (with or without port). */
 export function pageHreflangLine(p: PageAudit): string | null {
@@ -509,8 +522,13 @@ function printScanResult(
   // Robots / well-known files
   if (result.robots) {
     console.log(c('bold', '  Robots & Well-Known'));
+    const robots = result.robots;
+    const fileState = (path: string, present: boolean, absentColor: 'dim' | 'yellow' = 'dim') => {
+      const state = wellKnownState(robots, path, present);
+      return c(state === 'present' ? 'green' : state === 'absent' ? absentColor : 'yellow', state);
+    };
     console.log(
-      `    robots.txt: ${result.robots.robotsTxt ? c('green', 'present') : c('dim', 'absent')}${result.robots.robotsTxtHash ? ` (hash: ${result.robots.robotsTxtHash})` : ''}${formatRobotsSummary(result.robots.robotsSummary)}`,
+      `    robots.txt: ${fileState('/robots.txt', !!result.robots.robotsTxt)}${result.robots.robotsTxtHash ? ` (hash: ${result.robots.robotsTxtHash})` : ''}${formatRobotsSummary(result.robots.robotsSummary)}`,
     );
     if (result.robots.sitemapUrls.length)
       console.log(`    Sitemap: ${result.robots.sitemapUrls.join(', ')}`);
@@ -519,15 +537,15 @@ function printScanResult(
         ? ` — ${result.robots.adsTxtPubIds.length} pub-id(s): ${result.robots.adsTxtPubIds.slice(0, 3).join(', ')}`
         : '';
     console.log(
-      `    ads.txt: ${result.robots.adsTxt ? c('green', 'present') : c('dim', 'absent')}${adsFacts}`,
+      `    ads.txt: ${fileState('/ads.txt', !!result.robots.adsTxt)}${adsFacts}`,
     );
     console.log(
-      `    security.txt: ${result.robots.securityTxt ? c('green', 'present') : c('yellow', 'absent')}${formatSecurityTxtSummary(result.robots.securityTxtSummary)}`,
+      `    security.txt: ${fileState('/.well-known/security.txt', !!result.robots.securityTxt, 'yellow')}${formatSecurityTxtSummary(result.robots.securityTxtSummary)}`,
     );
     const h = result.robots.humansTxtSummary;
     const humansFacts = h ? ` — ${h.lines} lines${h.contact ? `, Contact: ${h.contact}` : ''}` : '';
     console.log(
-      `    humans.txt: ${result.robots.humansTxt ? c('green', 'present') : c('dim', 'absent')}${humansFacts}`,
+      `    humans.txt: ${fileState('/humans.txt', !!result.robots.humansTxt)}${humansFacts}`,
     );
   }
 

@@ -90,7 +90,7 @@ peep/
 └── README.md
 ```
 
-**36 source files, ~10,300 lines, 559 tests.**
+**36 source files, ~10,500 lines, 605 tests.**
 
 ## Data flow
 

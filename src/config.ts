@@ -16,7 +16,9 @@ const DEFAULTS: PeepConfig = {
   },
   scanning: {
     concurrency: 5,
-    timeout: 15000,
+    // Above a CDN edge's own origin timeout (~19 s for a 522), so a dead
+    // origin reports the edge's 5xx instead of a bare client-side timeout.
+    timeout: 25000,
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
     followRedirects: true,
     whoisEnabled: true,

@@ -139,7 +139,14 @@ export function evaluateCheck(
     if (!ran('robots')) {
       notes.push('security.txt not checked (robots excluded by --only)');
     } else if (!scanResult.robots?.securityTxt) {
-      failures.push(`security.txt not found — required by --require-security-txt`);
+      // Fail closed either way; say so when the miss is a failed fetch, not a 404.
+      // The "security.txt not found" prefix is what classifyCheckFailure keys on.
+      const fetchFailed = scanResult.robots?.fetchFailed?.includes('/.well-known/security.txt');
+      failures.push(
+        fetchFailed
+          ? `security.txt not found — its fetch failed, so it is not confirmed absent; required by --require-security-txt`
+          : `security.txt not found — required by --require-security-txt`,
+      );
     }
   }
 
@@ -183,6 +190,16 @@ export function evaluateCheck(
         for (const f of failing) {
           if (required.includes(f.name.toLowerCase())) {
             failures.push(`SEO check "${f.name}" not passing on ${t.label} — ${f.detail}`);
+          }
+        }
+      }
+      // A required robots.txt / Sitemap check that was not evaluated — the robots
+      // scanner ran but the file's fetch failed (timeout, 5xx, 403/429), so scanSeo
+      // omitted the check — fails closed, like --require-security-txt.
+      if (scanResult.seo && ran('robots')) {
+        for (const name of ['robots.txt', 'Sitemap']) {
+          if (required.includes(name.toLowerCase()) && !scanResult.seo.checks.some((ch) => ch.name === name)) {
+            failures.push(`SEO check "${name}" not passing on / — not evaluated (fetch failed), required by --require-seo`);
           }
         }
       }

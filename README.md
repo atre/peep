@@ -158,10 +158,10 @@ peep check example.com --cluster clean
 | `--fleet <path>` | | Read `domains` / `pages` from a `fleet.yaml` (default `./fleet.yaml` if present) — schema shared with looksy/texter/trusty: `domains: [...]`, `pages: [...]`, `locales: [...]`, `viewports: [...]`; peep uses only `domains` + `pages`. An explicit `.peeprc` domains list and an explicit `--pages` always win |
 | `--cluster <name>` | | Cluster context for `check` command (`clean` or `adult`) |
 | `--min-score <n>` | | Minimum security score for `check` command (default: 50) |
-| `--require-security-txt` | | Fail `check` if `security.txt` is absent |
+| `--require-security-txt` | | Fail `check` if `security.txt` is absent or its fetch failed |
 | `--require-email-auth` | | Fail `check` unless SPF is published with a `-all`/`~all` terminal and DMARC with `p=quarantine\|reject` — a transactional-mail domain without them is spoofable and lands in spam |
 | `--min-seo <n>` | | `check` only. Fail if the SEO score of the root page or any `--pages` route is below `n` |
-| `--require-seo <checks>` | | `check` only. Comma-separated SEO check names that must rate *good* on the root page and every `--pages` route, e.g. `"Open Graph,Canonical URL"` |
+| `--require-seo <checks>` | | `check` only. Comma-separated SEO check names that must rate *good* on the root page and every `--pages` route, e.g. `"Open Graph,Canonical URL"`. A required `robots.txt`/`Sitemap` whose fetch failed also fails |
 | `--expect-hreflang <g>` | | `check` only. Comma-separated `glob:none` pairs, e.g. `/blog/*:none` — routes matching the glob (trailing `*` = prefix match) are deliberately untranslated and exempt from the Hreflang check under `--require-seo` / `--min-seo` |
 | `--expect-noindex <g>` | | `check` only. Comma-separated route globs (trailing `*` = prefix) that are noindex by design, e.g. `/404*` — a NOINDEX there is a note, not a failure; the site-wide switch stays `--expect noindex` |
 | `--expect <state>` | | `check` only. `--expect noindex` (aliases `--prelaunch`, `--allow-noindex`, `--stage pre-launch`) converts a noindex failure into a PASS annotated `noindex (declared pre-launch)` — for a site that's public for a payment-provider review but deliberately kept noindex until go-live. Must be passed explicitly per invocation, never a `.peeprc` default, so it can't mask a forgotten noindex after launch |
@@ -189,7 +189,7 @@ Peep runs 11 scanners across three phases, plus two derived scores (`seo`, `secu
 | `content` | Adult keyword scoring (configurable threshold), meta rating, RTA label, affiliate network detection (adult + clean), ad network detection |
 | `security` | Security headers score (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, COOP, COEP, CORP, security.txt, server version disclosure). Informational checks: CORS `Access-Control-Allow-Origin: *` wildcard, HTML comments OPSEC warning (framework markers such as React/Next `<!--$-->` hydration boundaries are ignored), CSP script allowlist cross-reference (scripts loaded from origins not in `script-src`). Also extracts form/booking providers declared in CSP (`calendly.com`, `formspree.io`, …) and violation-report collectors (CSP `report-uri`, `Report-To`, `Reporting-Endpoints` — e.g. `<account>.report-uri.com`, Sentry ingest) for fleet correlation |
 | `tech` | Stack fingerprinting: frameworks (Next.js, Nuxt, Astro, Gatsby, Hugo, WordPress, etc.), CSS (Tailwind CSS via utility class analysis), CDNs (Cloudflare, Vercel, Netlify, AWS CloudFront), hosting (GitHub Pages, Cloudflare Pages — boosted by CNAME to `*.pages.dev`), servers (Nginx, Apache, Caddy), monitoring (NEL/Report-To network error logging) |
-| `seo` *(derived)* | SEO score over `html` + `robots`: title, meta description, canonical, Open Graph, Twitter card, language, viewport, JSON-LD, robots.txt, sitemap, hreflang, HTTPS. Addressable via `--only seo` (runs its source scanners); checks whose source scanner didn't actually produce a result — not selected under a partial `--only`, *or* selected but its fetch failed — are reported as *not evaluated* rather than failing, and the score itself is `null` ("not evaluated") rather than a fabricated 0 or 100 when nothing at all was evaluated |
+| `seo` *(derived)* | SEO score over `html` + `robots`: title, meta description, canonical, Open Graph, Twitter card, language, viewport, JSON-LD, robots.txt, sitemap, hreflang, HTTPS. Addressable via `--only seo` (runs its source scanners); checks whose source scanner didn't actually produce a result — not selected under a partial `--only`, *or* selected but its fetch failed — are reported as *not evaluated* rather than failing, and the score itself is `null` ("not evaluated") rather than a fabricated 0 or 100 when nothing at all was evaluated. robots.txt and the sitemap are judged per file: only a 404/410 answer (or an HTML page served in place of the file) counts as missing; a fetch that fails (network error, timeout, 5xx, 403/429) leaves that check *not evaluated* |
 
 Use `--only` to run a subset: `peep scan example.com --only dns,tls,security`. Derived scores are selectable too — `peep scan example.com --only seo` runs `html` + `robots` and computes the score.
 
@@ -396,6 +396,9 @@ CAA records and prints a verdict per record:
   a hit lists the selectors, a miss says which were probed (a sender's real
   selector may not be in the list, so this never fails `--require-email-auth`).
   DKIM present + `p=none` adds the hint *safe to move to p=quarantine*.
+  A null-sender domain (SPF is exactly `v=spf1 -all` and DMARC is `p=reject` for all mail)
+  reports a DKIM miss as info, not a warning — it sends no mail, so no key is
+  expected.
 
 Beyond posture, these records are **ownership signals** the correlation stage
 uses: the same `rua=` mailbox on two domains is the same mail administrator; an
@@ -437,11 +440,15 @@ check, SPF/DMARC/DKIM check, and scanner that failed to run, as
 `email:<domain>/<spf|dmarc|dkim>`, `scan:<domain>/<scanner>`). `missing`/`bad`
 security headers are `crit` unless the header is merely `missing` (then
 `warn`) — except HSTS missing on a host that answers plain HTTP, and a
-certificate expiring within 30 days, which are `crit` regardless:
+certificate expiring within 30 days, which are `crit` regardless.
+`missing`/`bad` SEO checks are `crit`, except a missing robots.txt or
+sitemap, which is `warn` (site-level and `@<route>` alike):
 
 Since unreleased: `check:<domain>/<rule>` (deploy-gate failures, crit; on
-`fleet -j` / `check -j`), `seo:<domain>/<check>@<route>` (one per `--pages`
-route issue), and warning-rated `sec:` rows are now `warn`.
+`fleet -j` / `check -j` — a failed scanner is already reported as
+`scan:<domain>/<scanner>` and gets no `check:` twin),
+`seo:<domain>/<check>@<route>` (one per `--pages` route issue), and
+warning-rated `sec:` rows are now `warn`.
 
 - `peep scan <domain> -j` (one domain) — the report itself; `findings[]` is
   a field on it, same as any other `ScanResult` field. Shape since 0.3.0.
@@ -512,7 +519,7 @@ Create a `.peeprc` file (JSON). Searched in order:
   },
   "scanning": {
     "concurrency": 5,
-    "timeout": 15000,
+    "timeout": 25000,
     "userAgent": "Mozilla/5.0 ...",
     "followRedirects": true,
     "whoisEnabled": true,
@@ -527,7 +534,7 @@ Create a `.peeprc` file (JSON). Searched in order:
 - **`thresholds.correlationWarning`** — isolation score < this triggers exit code 1 (default: 40)
 - **`thresholds.correlationCritical`** — used in critical finding logic (default: 70)
 - **`scanning.concurrency`** — max parallel domain scans (default: 5)
-- **`scanning.timeout`** — HTTP/TLS/asset fetch timeout in ms (default: 15000)
+- **`scanning.timeout`** — HTTP/TLS/asset fetch timeout in ms (default: 25000 — above a CDN edge's own connect timeout to the origin, so a dead origin shows as the edge's 522 rather than a bare timeout). A timeout error names the duration (`request timed out after 25s`); after an https timeout the `http://` fallback waits at most 10 s
 - **`scanning.whoisEnabled`** — set `false` to disable WHOIS globally (default: true)
 - **`scanning.hashContent`** — fetch and hash CSS/JS content instead of just URLs (default: true; toggle per-run with `--hash-content` / `--skip-content-hash`)
 

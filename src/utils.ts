@@ -331,8 +331,15 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
 
   // DKIM is informational — probed only at common selectors, so absence here
   // doesn't prove the domain has none (their selector may not be in the list).
+  // Null-sender domain (`v=spf1 -all` authorises nobody + DMARC p=reject):
+  // it sends no mail, so no DKIM key is expected — `info`, never a finding.
+  const spfTerms = spf ? spf.raw.trim().toLowerCase().split(/\s+/).slice(1) : [];
+  const nullSender = spfTerms.length === 1 && spfTerms[0] === '-all'
+    && dmarc?.policy === 'reject' && (dmarc.pct === null || dmarc.pct === 100);
   if (dkim.length) {
     out.push({ name: 'DKIM', rating: 'good', value: dkim.map((d) => d.selector).join(', '), detail: `DKIM key found at selector(s): ${dkim.map((d) => d.selector).join(', ')}` });
+  } else if (nullSender) {
+    out.push({ name: 'DKIM', rating: 'info', value: 'none', detail: 'null-sender domain (SPF -all, DMARC p=reject) — sends no mail, DKIM not expected' });
   } else {
     out.push({ name: 'DKIM', rating: 'warning', value: 'none', detail: `no DKIM at common selectors (probed: ${DKIM_SELECTORS.join(', ')})` });
   }

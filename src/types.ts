@@ -174,6 +174,10 @@ export interface RobotsResult {
   robotsSummary?: RobotsTxtSummary;
   securityTxtSummary?: SecurityTxtSummary;
   humansTxtSummary?: HumansTxtSummary;
+  /** Probed paths whose fetch failed (network error, timeout, 5xx, 403/429 …).
+   *  For these a `null` above means "unknown", not "absent". Omitted when every
+   *  probe got a definitive answer (present since 0.6 — absent in older JSON). */
+  fetchFailed?: string[];
 }
 
 export interface HumansTxtSummary {
