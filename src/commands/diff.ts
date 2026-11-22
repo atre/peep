@@ -113,8 +113,8 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
     const pagesB = new Map((sb.pageAudits ?? []).map((p) => [p.route, p]));
     for (const [route, pb] of pagesB) {
       const pa = pagesA.get(route);
-      if (!pa) continue; // route not in baseline — nothing to compare against
-      stats.fields += 3; // ok, isNoindex, canonicalUrl
+      if (!pa) { changes.push({ type: 'page_change', domain, detail: `${domain}${route}: route added` }); continue; }
+      stats.fields += 4; // ok, isNoindex, canonicalUrl, title
       if (pa.ok !== pb.ok) {
         changes.push({ type: 'page_change', domain, detail: `${domain}${route}: ${pa.ok ? 'OK' : 'unreachable'} → ${pb.ok ? 'OK' : `unreachable (HTTP ${pb.statusCode ?? '?'})`}` });
         continue;
@@ -125,9 +125,11 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
       if ((pa.canonicalUrl ?? null) !== (pb.canonicalUrl ?? null)) {
         changes.push({ type: 'page_change', domain, detail: `${domain}${route}: canonical ${pa.canonicalUrl ?? '(none)'} → ${pb.canonicalUrl ?? '(none)'}` });
       }
+      if ((pa.title ?? null) !== (pb.title ?? null)) changes.push({ type: 'page_change', domain, detail: `${domain}${route}: title ${pa.title == null ? '(none)' : `"${pa.title}"`} → ${pb.title == null ? '(none)' : `"${pb.title}"`}` });
       diffScore(stats, changes, domain, `${route} SEO score`, pa.seoScore, pb.seoScore, 'page_change');
       diffFailingChecks(stats, changes, domain, route, pa.seoIssues, pb.seoIssues, 'page_change');
     }
+    for (const route of pagesA.keys()) if (!pagesB.has(route)) changes.push({ type: 'page_change', domain, detail: `${domain}${route}: route removed` });
   }
 
   // Correlation findings diff

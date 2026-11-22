@@ -1,5 +1,5 @@
 import type { ScanResult, Finding } from './types.js';
-import { emailAuthChecks, isExplicitHttpTarget } from './utils.js';
+import { emailAuthChecks, isExplicitHttpTarget, classifyCheckFailure } from './utils.js';
 
 function slug(name: string): string {
   return name
@@ -18,6 +18,20 @@ function severityFor(rating: string): 'crit' | 'warn' | null {
 /** Scan target to print in `peep scan …` hints: keeps an explicit http:// scheme. */
 export function hintTarget(result: Pick<ScanResult, 'domain' | 'url'>): string {
   return isExplicitHttpTarget(result) ? `http://${result.domain}` : result.domain;
+}
+
+/** Deploy-gate failures (`peep check` / `fleet`) as crit `check:<domain>/<rule>` findings. */
+export function checkFindings(result: Pick<ScanResult, 'domain' | 'url'>, failures: string[]): Finding[] {
+  return failures.map((f) => {
+    const { route, name } = classifyCheckFailure(f);
+    return {
+      id: `check:${result.domain}/${slug(route ? `${name} ${route}` : name)}`,
+      scope: 'site' as const,
+      severity: 'crit' as const,
+      title: f,
+      hint: `peep check ${hintTarget(result)}`,
+    };
+  });
 }
 
 /**
@@ -74,6 +88,7 @@ export function toFindings(result: ScanResult): Finding[] {
     let severity: 'crit' | 'warn' | null = null;
     if (h.rating === 'bad') severity = 'crit';
     else if (h.rating === 'missing') severity = 'warn';
+    else if (h.rating === 'warning') severity = 'warn';
     if (!severity) continue;
     const hstsPlainHttp =
       h.name === 'Strict-Transport-Security' &&
@@ -118,6 +133,22 @@ export function toFindings(result: ScanResult): Finding[] {
       detail: ch.detail,
       hint: `peep scan ${target} --only seo`,
     });
+  }
+
+  for (const p of gate ? [] : (result.pageAudits ?? [])) {
+    if (!p.ok) continue;
+    for (const ch of p.seoIssues ?? []) {
+      const severity = severityFor(ch.rating);
+      if (!severity) continue;
+      findings.push({
+        id: `seo:${domain}/${slug(ch.name)}@${p.route}`,
+        scope: 'site',
+        severity,
+        title: `${p.route} ${ch.name}: ${ch.detail}`,
+        detail: ch.detail,
+        hint: `peep scan ${target} --pages ${p.route} --only seo`,
+      });
+    }
   }
 
   for (const ch of emailAuthChecks(result.dns, isExplicitHttpTarget(result)) ?? []) {

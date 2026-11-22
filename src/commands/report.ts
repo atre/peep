@@ -2,6 +2,7 @@ import { scanDomain } from '../scanners/index.js';
 import { mapConcurrent } from '../concurrency.js';
 import { computeCorrelation } from '../correlation/matrix.js';
 import { buildReport, formatReportText, formatReportJson } from '../correlation/scoring.js';
+import { collapseRedirectAliases } from './correlate.js';
 import type { PeepConfig, ScanResult } from '../types.js';
 import { c, formatDuration, getCluster, parsePagesFlag, realErrors, writeOutputFile } from '../utils.js';
 
@@ -63,25 +64,16 @@ export async function cmdReport(
 
   // Correlation
   console.error('Computing correlation...');
-  const { findings, matrix } = computeCorrelation(results, effectiveConfig.fleet.clusters);
-  const report = buildReport(results, findings, matrix);
+  const { kept, aliases } = collapseRedirectAliases(results);
+  for (const a of aliases) console.error(c('dim', `  ${a.from} → ${a.to} (same site, not correlated)`));
+  const { findings, matrix } = computeCorrelation(kept, effectiveConfig.fleet.clusters);
+  const report = buildReport(kept, findings, matrix);
 
   // Per-site summary
   console.log(`\n${c('bold', 'Per-Site Summary')}`);
   console.log('-'.repeat(70));
   for (const r of results) {
-    const cluster = getCluster(r.domain, config.fleet.clusters) ?? '-';
-    const adult = r.content?.isAdult ? c('red', 'ADULT') : c('green', 'CLEAN');
-    const score = r.content?.adultScore ?? 0;
-    const errCount = realErrors(r.errors).length;
-    const ip = r.dns?.a?.[0] ?? '-';
-    const indexStatus = r.isNoindex ? c('yellow', 'NOINDEX') : c('green', 'LIVE');
-
-    console.log(
-      `  ${r.domain.padEnd(28)} ${adult.padEnd(20)} ${indexStatus.padEnd(16)} score:${String(score).padStart(3)} ` +
-      `IP:${ip.padEnd(16)} cluster:${cluster.padEnd(10)} ` +
-      `${errCount > 0 ? c('yellow', `${errCount}err`) : ''}`,
-    );
+    console.log(siteSummaryLine(r, config.fleet.clusters));
   }
 
   // Full correlation report
@@ -106,3 +98,18 @@ export async function cmdReport(
   }
 }
 
+
+/** One per-site line of the `report` summary; the number is the adult-content score, labelled as such. */
+export function siteSummaryLine(r: ScanResult, clusters: Record<string, string[]>): string {
+  const cluster = getCluster(r.domain, clusters) ?? '-';
+  const adult = r.content?.isAdult ? c('red', 'ADULT') : c('green', 'CLEAN');
+  const score = r.content?.adultScore ?? 0;
+  const errCount = realErrors(r.errors).length;
+  const ip = r.dns?.a?.[0] ?? '-';
+  const indexStatus = r.isNoindex ? c('yellow', 'NOINDEX') : c('green', 'LIVE');
+  return (
+    `  ${r.domain.padEnd(28)} ${adult.padEnd(20)} ${indexStatus.padEnd(16)} content:${String(score).padStart(3)} ` +
+    `IP:${ip.padEnd(16)} cluster:${cluster.padEnd(10)} ` +
+    `${errCount > 0 ? c('yellow', `${errCount}err`) : ''}`
+  );
+}

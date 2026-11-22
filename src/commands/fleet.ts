@@ -1,7 +1,7 @@
 import { scanDomain, type ScanOptions } from '../scanners/index.js';
 import { mapConcurrent } from '../concurrency.js';
 import { evaluateCheck, buildCheckGateOptions } from './check.js';
-import { rollupFindings } from '../findings.js';
+import { rollupFindings, checkFindings } from '../findings.js';
 import type { PeepConfig, ScanResult, OutputFormat, Finding } from '../types.js';
 import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, classifyCheckFailure, realErrors, isExplicitHttpTarget, type EmailAuthCheck } from '../utils.js';
 
@@ -35,6 +35,15 @@ export interface FailureRollupEntry {
  * to one domain still gets its own entry (count 1) so nothing is dropped —
  * callers decide how to render the count-1 tail.
  */
+/** Fold each domain's deploy-gate failures into its `findings` so the rollup sees them. */
+export function attachCheckFindings(results: ScanResult[], checkResults: FleetCheckResult[]): void {
+  for (const cr of checkResults) {
+    if (cr.failures.length === 0) continue;
+    const r = results.find((x) => x.domain === cr.domain);
+    if (r) r.findings = [...(r.findings ?? []), ...checkFindings(r, cr.failures)];
+  }
+}
+
 export function rollupCheckFailures(results: FleetCheckResult[]): FailureRollupEntry[] {
   const totalDomains = results.length;
   const byKey = new Map<string, { route: string | null; name: string; domains: string[] }>();
@@ -167,6 +176,7 @@ export async function cmdFleet(
     const { failures, notes } = evaluateCheck(r.domain, r, config.fleet.clusters, gateOpts);
     return { domain: r.domain, passed: failures.length === 0, failures, notes };
   });
+  attachCheckFindings(results, checkResults);
   const rollup = rollupCheckFailures(checkResults);
 
   if (format === 'text') {

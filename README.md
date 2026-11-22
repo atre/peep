@@ -439,6 +439,10 @@ security headers are `crit` unless the header is merely `missing` (then
 `warn`) — except HSTS missing on a host that answers plain HTTP, and a
 certificate expiring within 30 days, which are `crit` regardless:
 
+Since unreleased: `check:<domain>/<rule>` (deploy-gate failures, crit; on
+`fleet -j` / `check -j`), `seo:<domain>/<check>@<route>` (one per `--pages`
+route issue), and warning-rated `sec:` rows are now `warn`.
+
 - `peep scan <domain> -j` (one domain) — the report itself; `findings[]` is
   a field on it, same as any other `ScanResult` field. Shape since 0.3.0.
 - `peep scan <domain1> <domain2> ... -j` (two or more) — `{ results, findings }`:

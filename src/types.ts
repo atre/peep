@@ -423,6 +423,8 @@ export interface CorrelationReport {
    *  Optional for backwards-compatible JSON. */
   unreachable?: Array<{ domain: string; reason: string }>;
   findings: CorrelationFinding[];
+  /** Why correlation was not evaluated (e.g. fewer than 2 domains); score is then meaningless. */
+  skipped?: string;
   score: number;
   matrix: Record<string, Record<string, number>>;
   summary: { critical: number; high: number; medium: number; low: number };

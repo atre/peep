@@ -1,8 +1,22 @@
 import { cmdFleet } from './fleet.js';
 import { computeCorrelation, type CorrelationOptions } from '../correlation/matrix.js';
 import { buildReport, formatReportText, formatReportJson } from '../correlation/scoring.js';
-import type { PeepConfig, OutputFormat } from '../types.js';
+import type { PeepConfig, OutputFormat, ScanResult } from '../types.js';
 import { c, writeOutputFile } from '../utils.js';
+
+/** Drop results whose final URL lands on another scanned host (e.g. www → apex): same site, not a pair. */
+export function collapseRedirectAliases(results: ScanResult[]): { kept: ScanResult[]; aliases: Array<{ from: string; to: string }> } {
+  const scanned = new Set(results.map((r) => r.domain));
+  const kept: ScanResult[] = [];
+  const aliases: Array<{ from: string; to: string }> = [];
+  for (const r of results) {
+    let host: string | null = null;
+    try { host = new URL(r.http?.finalUrl ?? '').host.toLowerCase(); } catch { /* no final URL */ }
+    if (host && host !== r.domain && scanned.has(host)) aliases.push({ from: r.domain, to: host });
+    else kept.push(r);
+  }
+  return { kept, aliases };
+}
 
 export async function cmdCorrelate(
   domains: string[],
@@ -27,8 +41,10 @@ export async function cmdCorrelate(
 
   // Compute correlation
   const corrOpts: CorrelationOptions = { verbose: flags.verbose === true };
-  const { findings, matrix } = computeCorrelation(results, effectiveConfig.fleet.clusters, corrOpts);
-  const report = buildReport(results, findings, matrix);
+  const { kept, aliases } = collapseRedirectAliases(results);
+  for (const a of aliases) console.error(c('dim', `  ${a.from} → ${a.to} (same site, not correlated)`));
+  const { findings, matrix } = computeCorrelation(kept, effectiveConfig.fleet.clusters, corrOpts);
+  const report = buildReport(kept, findings, matrix);
 
   if (outFile) {
     // .json → JSON report; any other extension → the human-readable text report
@@ -46,6 +62,8 @@ export async function cmdCorrelate(
       console.log(c('red', `\nExit code 2: ${report.summary.critical} critical findings need immediate attention`));
     } else if (report.score < config.thresholds.correlationWarning) {
       console.log(c('yellow', `\nExit code 1: Isolation score ${report.score}/100 below warning threshold ${config.thresholds.correlationWarning}`));
+    } else if (report.skipped) {
+      console.log(c('dim', `\n${report.skipped}`));
     } else {
       const down = report.unreachable?.length ?? 0;
       const caveat = down > 0 ? c('yellow', ` (${down} of ${report.domains.length} sites unreachable — content-level correlation not evaluated for them)`) : '';

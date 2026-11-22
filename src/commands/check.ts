@@ -5,6 +5,7 @@ import {
   SELECTABLE_SCANNERS,
 } from '../scanners/index.js';
 import type { PeepConfig, CheckResult, ScanResult } from '../types.js';
+import { checkFindings } from '../findings.js';
 import {
   c,
   getCluster,
@@ -386,6 +387,7 @@ export async function cmdCheck(
     config.fleet.clusters,
     gateOpts,
   );
+  scanResult.findings = [...(scanResult.findings ?? []), ...checkFindings(scanResult, failures)];
   const secScore = scanResult.security?.score ?? 0;
   const minSeoScore = gateOpts.minSeoScore;
   const expectNoindex = gateOpts.expectNoindex;

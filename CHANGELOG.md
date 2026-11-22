@@ -15,12 +15,18 @@
 - Deliberate skips (`skipped …`) no longer count as errors in text output; they print under a separate `Skipped` heading (JSON `errors[]` unchanged). The fleet spoofable-email list honours explicit `http://` targets.
 - Finding hints keep an explicit `http://` scheme (`peep scan http://127.0.0.1:4321 --only security`).
 - An empty DNS section on an IP-literal target says `(IP literal — no DNS records)`.
+- `peep diff` reports a changed page title and routes that appeared/disappeared (`<route>: route added|removed`).
+- `report` labels the per-site content score `content:`; a one-domain `correlate`/`report` prints `Isolation score: n/a` (JSON `skipped`) instead of 100/100.
+- `correlate`/`report` fold a host that redirects to another scanned host (e.g. `www` → apex) instead of scoring them as a pair.
 
 ### Ergonomics
 
 - `--expect-noindex <globs>` marks individual routes as noindex by design.
 - `check -v` lists the security checks that cost score.
 - `fleet [domain...]` scans the given domains instead of the `.peeprc` fleet.
+- Deploy-gate failures are `check:<domain>/<rule>` findings (crit) on `fleet -j` / `check -j`.
+- Warning-rated security rows (ACAO `*`, `HTML comments`, CSP allowlist, weak values) are `warn` findings.
+- Per-page `--pages` SEO issues are `seo:<domain>/<check>@<route>` findings.
 
 ## 0.5.0 — 2026-11-10
 

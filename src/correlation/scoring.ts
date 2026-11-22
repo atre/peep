@@ -22,6 +22,7 @@ export function buildReport(
     score,
     matrix,
     summary,
+    ...(results.length < 2 ? { skipped: 'single domain — correlation skipped (need ≥ 2 domains)' } : {}),
   };
 }
 
@@ -187,7 +188,7 @@ export function formatReportText(report: CorrelationReport): string {
   lines.push('='.repeat(50));
   lines.push(`Scan time: ${report.timestamp}`);
   lines.push(`Domains: ${report.domains.length}`);
-  lines.push(`Isolation score: ${report.score}/100`);
+  lines.push(report.skipped ? `Isolation score: n/a — ${report.skipped}` : `Isolation score: ${report.score}/100`);
   const unreachable = report.unreachable ?? [];
   if (unreachable.length > 0) {
     // Without this, a fleet where 7 of 10 sites are down reads "93/100 — looks

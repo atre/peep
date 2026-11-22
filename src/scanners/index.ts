@@ -252,8 +252,6 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   }
 
   result.exposedIdentifiers = collectExposedIdentifiers(result);
-  result.findings = toFindings(result);
-
   // Multi-page scanning: fetch top N sitemap pages and merge form endpoints
   if (opts.pages && opts.pages > 0 && result.robots?.sitemapUrls.length) {
     try {
@@ -315,6 +313,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
     }
   }
 
+  result.findings = toFindings(result);
   result.duration = Date.now() - start;
   return result;
 }
