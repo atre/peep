@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-11-22
+
+Local targets, fail-closed gates and a complete `findings[]`. JSON consumers: `check:<domain>/<rule>` and `seo:<domain>/<check>@<route>` findings are new, warning-rated `sec:` rows and a missing robots.txt/sitemap are `warn`, and the default `scanning.timeout` is 25 s.
 
 ### Wrong or misleading output fixed
 

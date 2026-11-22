@@ -444,7 +444,7 @@ certificate expiring within 30 days, which are `crit` regardless.
 `missing`/`bad` SEO checks are `crit`, except a missing robots.txt or
 sitemap, which is `warn` (site-level and `@<route>` alike):
 
-Since unreleased: `check:<domain>/<rule>` (deploy-gate failures, crit; on
+Since 0.6.0: `check:<domain>/<rule>` (deploy-gate failures, crit; on
 `fleet -j` / `check -j` — a failed scanner is already reported as
 `scan:<domain>/<scanner>` and gets no `check:` twin),
 `seo:<domain>/<check>@<route>` (one per `--pages` route issue), and
