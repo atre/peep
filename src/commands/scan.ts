@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { scanDomain, validateScannerNames, SELECTABLE_SCANNERS } from '../scanners/index.js';
 import { analyticsVendors } from '../scanners/analytics.js';
 import type {
@@ -26,7 +27,17 @@ import {
   emailAuthChecks,
   isExplicitHttpTarget,
   EXPLICIT_HTTP_TARGET_SKIP_REASON,
+  realErrors,
 } from '../utils.js';
+
+/** Explains an empty DNS section for IP-literal targets (with or without port). */
+export function dnsSectionNote(domain: string): string | null {
+  try {
+    return isIP(new URL(`http://${domain}`).hostname.replace(/^\[|\]$/g, '')) !== 0 ? '(IP literal — no DNS records)' : null;
+  } catch {
+    return null;
+  }
+}
 
 export async function cmdScan(
   domains: string[],
@@ -74,7 +85,7 @@ export async function cmdScan(
     results.push(result);
 
     if (format === 'text' && !quiet) {
-      const errCount = result.errors.length;
+      const errCount = realErrors(result.errors).length;
       const errStr = errCount > 0 ? ` ${c('yellow', `(${errCount} errors)`)}` : '';
       const noindexStr = result.isNoindex ? ` ${c('yellow', '[NOINDEX]')}` : '';
       const gateStr = result.http?.authGate ? ` ${c('yellow', '[AUTH-GATED]')}` : '';
@@ -207,7 +218,7 @@ export function briefLines(r: ScanResult): string[] {
   for (const ch of emailAuthChecks(r.dns, isExplicitHttpTarget(r)) ?? []) {
     if (isRed(ch.rating)) details.push(`  - ${ch.name}: ${ch.detail}`);
   }
-  for (const e of r.errors) {
+  for (const e of realErrors(r.errors)) {
     details.push(`  ! [${e.scanner}] ${e.error}`);
   }
 
@@ -265,6 +276,8 @@ function printScanResult(
   // DNS
   if (result.dns) {
     console.log(c('bold', '  DNS'));
+    const ipNote = dnsSectionNote(result.domain);
+    if (ipNote) console.log(`    ${c('dim', ipNote)}`);
     if (result.dns.a.length) console.log(`    A:  ${result.dns.a.join(', ')}`);
     if (result.dns.aaaa.length) console.log(`    AAAA: ${result.dns.aaaa.join(', ')}`);
     if (result.dns.mx.length)
@@ -655,10 +668,18 @@ function printScanResult(
   }
 
   // Errors
-  if (result.errors.length > 0) {
+  const realErrs = realErrors(result.errors);
+  if (realErrs.length > 0) {
     console.log(c('bold', '  Errors'));
-    for (const e of result.errors) {
+    for (const e of realErrs) {
       console.log(`    ${c('yellow', e.scanner)}: ${e.error}`);
+    }
+  }
+  const skips = result.errors.filter((e) => e.error.startsWith('skipped'));
+  if (skips.length > 0) {
+    console.log(c('bold', '  Skipped'));
+    for (const e of skips) {
+      console.log(`    ${c('dim', e.scanner)}: ${e.error}`);
     }
   }
 

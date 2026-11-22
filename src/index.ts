@@ -10,7 +10,7 @@ import { cmdClassify } from './commands/classify.js';
 import { cmdReport } from './commands/report.js';
 import { cmdDiff } from './commands/diff.js';
 import { cmdCheck } from './commands/check.js';
-import { normalizeDomain, strippedPath } from './utils.js';
+import { normalizeDomain, strippedPath, allExplicitHttp } from './utils.js';
 import { installDnsOverride } from './resolver.js';
 
 async function main(): Promise<void> {
@@ -30,7 +30,7 @@ async function main(): Promise<void> {
   // Honor an explicit http:// target (LAN IP, pre-TLS staging): every scanner
   // fetch uses this scheme instead of assuming https. Only when ALL inputs are
   // explicitly http — mixed-scheme multi-domain scans keep the https default.
-  if (domains.length > 0 && domains.every((d) => /^http:\/\//i.test(d))) {
+  if (domains.length > 0 ? allExplicitHttp(domains) : config.fleet.explicitHttp === true) {
     config.scanning.scheme = 'http';
     console.error('Note: explicit http:// target — scanning over plain HTTP.');
   }

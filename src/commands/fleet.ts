@@ -3,7 +3,7 @@ import { mapConcurrent } from '../concurrency.js';
 import { evaluateCheck, buildCheckGateOptions } from './check.js';
 import { rollupFindings } from '../findings.js';
 import type { PeepConfig, ScanResult, OutputFormat, Finding } from '../types.js';
-import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, classifyCheckFailure, type EmailAuthCheck } from '../utils.js';
+import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, classifyCheckFailure, realErrors, isExplicitHttpTarget, type EmailAuthCheck } from '../utils.js';
 
 /**
  * Fleet-wide gate result: `evaluateCheck()` run per domain (same gate as
@@ -151,7 +151,7 @@ export async function cmdFleet(
     completed++;
     if (format === 'text' && !quiet) {
       const pct = Math.round((completed / domains.length) * 100);
-      const errStr = result.errors.length > 0 ? c('yellow', ` (${result.errors.length} err)`) : '';
+      const errStr = realErrors(result.errors).length > 0 ? c('yellow', ` (${realErrors(result.errors).length} err)`) : '';
       const adultStr = result.content?.isAdult ? c('red', ' [ADULT]') : '';
       const noindexStr = result.isNoindex ? c('yellow', ' [NOINDEX]') : '';
       const downStr = isErrorStatus(result.http?.statusCode) ? c('red', ` [HTTP ${result.http!.statusCode}]`) : '';
@@ -198,7 +198,7 @@ export async function cmdFleet(
     // Email posture: a fleet-level list of spoofable domains (no SPF/DMARC or
     // DMARC p=none) — the same fact per-domain in `scan`, rolled up here.
     const spoofable = results
-      .map((r) => ({ domain: r.domain, checks: emailAuthChecks(r.dns) }))
+      .map((r) => ({ domain: r.domain, checks: emailAuthChecks(r.dns, isExplicitHttpTarget(r)) }))
       .filter((x): x is { domain: string; checks: EmailAuthCheck[] } => !!x.checks && x.checks.some((ch) => ch.rating !== 'good' && ch.rating !== 'info'));
     if (spoofable.length > 0) {
       const label = quiet ? '' : '  ';

@@ -439,6 +439,8 @@ export interface PeepConfig {
 export interface FleetConfig {
   domains: string[];
   clusters: Record<string, string[]>;
+  /** Every raw fleet entry was an explicit http:// URL (scheme is dropped by normalization). */
+  explicitHttp?: boolean;
 }
 
 export interface ThresholdConfig {

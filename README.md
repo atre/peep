@@ -527,6 +527,12 @@ Create a `.peeprc` file (JSON). Searched in order:
 - **`scanning.whoisEnabled`** — set `false` to disable WHOIS globally (default: true)
 - **`scanning.hashContent`** — fetch and hash CSS/JS content instead of just URLs (default: true; toggle per-run with `--hash-content` / `--skip-content-hash`)
 
+**Local targets.** `http://host:port` targets are supported on every command (scheme and port are kept). An IP literal or explicit `http://` target skips TLS and WHOIS and does not judge SPF/DMARC. `fleet.domains` may hold full `http://` URLs — when every entry is `http://`, the fleet scans over plain HTTP:
+
+```json
+{ "fleet": { "domains": ["http://127.0.0.1:4321", "http://127.0.0.1:4322"] } }
+```
+
 ## Exit codes
 
 | Code | Meaning |

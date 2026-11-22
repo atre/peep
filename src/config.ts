@@ -1,7 +1,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { PeepConfig } from './types.js';
-import { normalizeDomain } from './utils.js';
+import { normalizeDomain, allExplicitHttp } from './utils.js';
 import type { FleetFile } from './fleet-config.js';
 
 const DEFAULTS: PeepConfig = {
@@ -71,6 +71,8 @@ function sanitize<T extends Record<string, unknown>>(obj: T): T {
 }
 
 function postProcess(config: PeepConfig): PeepConfig {
+  const rawEntries = config.fleet.domains.length > 0 ? config.fleet.domains : Object.values(config.fleet.clusters).flat();
+  const explicitHttp = allExplicitHttp(rawEntries);
   // Normalize all domain entries
   const normalizedDomains = config.fleet.domains.map(normalizeDomain);
 
@@ -100,6 +102,7 @@ function postProcess(config: PeepConfig): PeepConfig {
     fleet: {
       domains: finalDomains,
       clusters: normalizedClusters,
+      ...(explicitHttp ? { explicitHttp: true } : {}),
     },
   };
 }

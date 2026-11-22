@@ -3,7 +3,7 @@ import { mapConcurrent } from '../concurrency.js';
 import { computeCorrelation } from '../correlation/matrix.js';
 import { buildReport, formatReportText, formatReportJson } from '../correlation/scoring.js';
 import type { PeepConfig, ScanResult } from '../types.js';
-import { c, formatDuration, getCluster, parsePagesFlag, writeOutputFile } from '../utils.js';
+import { c, formatDuration, getCluster, parsePagesFlag, realErrors, writeOutputFile } from '../utils.js';
 
 export async function cmdReport(
   domains: string[],
@@ -73,7 +73,7 @@ export async function cmdReport(
     const cluster = getCluster(r.domain, config.fleet.clusters) ?? '-';
     const adult = r.content?.isAdult ? c('red', 'ADULT') : c('green', 'CLEAN');
     const score = r.content?.adultScore ?? 0;
-    const errCount = r.errors.length;
+    const errCount = realErrors(r.errors).length;
     const ip = r.dns?.a?.[0] ?? '-';
     const indexStatus = r.isNoindex ? c('yellow', 'NOINDEX') : c('green', 'LIVE');
 

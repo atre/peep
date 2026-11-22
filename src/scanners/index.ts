@@ -12,7 +12,7 @@ import { scanSecurity, annotateHostDefaults } from './security.js';
 import { scanSeo } from './seo.js';
 import { scanTech } from './tech.js';
 import type { ScanResult, ScanningConfig, RobotsResult, PageAudit, HreflangAlternate, AnalyticsResult } from '../types.js';
-import { collectExposedIdentifiers, EXPLICIT_HTTP_TARGET_SKIP_REASON, origin, DEFAULT_PAGES_LIMIT, routeMatchesGlob } from '../utils.js';
+import { collectExposedIdentifiers, EXPLICIT_HTTP_TARGET_SKIP_REASON, isLocalTarget, rebaseToTarget, origin, DEFAULT_PAGES_LIMIT, routeMatchesGlob } from '../utils.js';
 import { mapConcurrent } from '../concurrency.js';
 import { toFindings } from '../findings.js';
 
@@ -494,18 +494,20 @@ async function collectSitemapPageUrls(
   maxPages: number,
   config: ScanningConfig,
 ): Promise<string[]> {
-  const xml = await fetchSitemap(sitemapUrl, config);
+  const local = isLocalTarget(domain, config.scheme);
+  const rb = (x: string): string => (local ? rebaseToTarget(x, domain, config.scheme ?? 'https') : x);
+  const xml = await fetchSitemap(rb(sitemapUrl), config);
   if (!xml) return [];
 
   const parsed = parseSitemap(xml, domain);
-  if (!parsed.isIndex) return parsed.pageUrls.slice(0, maxPages);
+  if (!parsed.isIndex) return parsed.pageUrls.map(rb).filter((x) => isHtmlPageUrl(x, domain)).slice(0, maxPages);
 
   // Sitemap index — recurse one level into child sitemaps (no deeper).
   const pages: string[] = [];
   for (const childUrl of parsed.locs.slice(0, MAX_CHILD_SITEMAPS)) {
-    const childXml = await fetchSitemap(childUrl, config);
+    const childXml = await fetchSitemap(rb(childUrl), config);
     if (!childXml) continue;
-    for (const pageUrl of parseSitemap(childXml, domain).pageUrls) {
+    for (const pageUrl of parseSitemap(childXml, domain).pageUrls.map(rb).filter((x) => isHtmlPageUrl(x, domain))) {
       pages.push(pageUrl);
       if (pages.length >= maxPages) return pages;
     }

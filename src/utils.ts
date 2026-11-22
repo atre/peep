@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { DnsResult, ScanningConfig, ScanResult } from './types.js';
@@ -451,4 +452,38 @@ export function classifyCheckFailure(failure: string): { route: string | null; n
   if (m) return { route: null, name: `Critical scanner error [${m[1]}]` };
 
   return { route: null, name: failure };
+}
+
+/** True for targets that are the user's own machine/LAN: explicit http, IP literal, localhost, *.localhost, *.local. */
+export function isLocalTarget(domain: string, scheme?: 'http' | 'https'): boolean {
+  if (scheme === 'http') return true;
+  let h: string;
+  try { h = new URL(`http://${domain}`).hostname.replace(/^\[|\]$/g, '').toLowerCase(); } catch { return false; }
+  return isIP(h) !== 0 || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local');
+}
+
+/** Swap scheme and host of a URL for the scan target, keeping path + query. */
+export function rebaseToTarget(rawUrl: string, domain: string, scheme: 'http' | 'https'): string {
+  try {
+    const u = new URL(rawUrl);
+    return `${scheme}://${domain}${u.pathname}${u.search}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
+/** True when every raw entry is an explicit http:// URL (and there is at least one). */
+export function allExplicitHttp(raw: string[]): boolean {
+  return raw.length > 0 && raw.every((d) => /^http:\/\//i.test(d));
+}
+
+/** Host and port for a TLS connection to `host[:port]`; 443 when no port. */
+export function splitHostPort(target: string): { host: string; port: number } {
+  const u = new URL(`https://${target}`);
+  return { host: u.hostname.replace(/^\[|\]$/g, ''), port: u.port ? Number(u.port) : 443 };
+}
+
+/** Errors that are real failures — deliberate skips ("skipped …") are not errors. */
+export function realErrors(errors: ScanResult['errors']): ScanResult['errors'] {
+  return errors.filter((e) => !e.error.startsWith('skipped'));
 }

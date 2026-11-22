@@ -15,6 +15,11 @@ function severityFor(rating: string): 'crit' | 'warn' | null {
   return null;
 }
 
+/** Scan target to print in `peep scan …` hints: keeps an explicit http:// scheme. */
+export function hintTarget(result: Pick<ScanResult, 'domain' | 'url'>): string {
+  return isExplicitHttpTarget(result) ? `http://${result.domain}` : result.domain;
+}
+
 /**
  * Convert a scan's non-good checks into pulse-shaped findings — additive to
  * the existing JSON, no existing key changes. Covers security headers, SEO
@@ -25,6 +30,7 @@ function severityFor(rating: string): 'crit' | 'warn' | null {
 export function toFindings(result: ScanResult): Finding[] {
   const findings: Finding[] = [];
   const domain = result.domain;
+  const target = hintTarget(result);
 
   // A scanner that could not run at all is a crit finding, first in the list —
   // a total failure must never render as a shorter (greener-looking) findings
@@ -37,7 +43,7 @@ export function toFindings(result: ScanResult): Finding[] {
       scope: 'site',
       severity: 'crit',
       title: `${e.scanner} scanner failed: ${e.error}`,
-      hint: `peep scan ${domain} --only ${e.scanner}`,
+      hint: `peep scan ${target} --only ${e.scanner}`,
     });
   }
 
@@ -55,7 +61,7 @@ export function toFindings(result: ScanResult): Finding[] {
       severity: 'warn',
       title: `Target requires authentication (${gate.provider}) — scanned the login challenge, not the site`,
       detail: gate.detail,
-      hint: `peep scan ${domain} --only http`,
+      hint: `peep scan ${target} --only http`,
     });
   }
 
@@ -81,7 +87,7 @@ export function toFindings(result: ScanResult): Finding[] {
       severity,
       title: `${h.name}: ${h.detail}`,
       detail,
-      hint: `peep scan ${domain} --only security`,
+      hint: `peep scan ${target} --only security`,
     });
   }
 
@@ -96,7 +102,7 @@ export function toFindings(result: ScanResult): Finding[] {
         scope: 'site',
         severity,
         title: d < 0 ? `certificate expired ${-d} days ago` : `certificate expires in ${d} days`,
-        hint: `peep scan ${domain} --only tls`,
+        hint: `peep scan ${target} --only tls`,
       });
     }
   }
@@ -110,7 +116,7 @@ export function toFindings(result: ScanResult): Finding[] {
       severity,
       title: `${ch.name}: ${ch.detail}`,
       detail: ch.detail,
-      hint: `peep scan ${domain} --only seo`,
+      hint: `peep scan ${target} --only seo`,
     });
   }
 
@@ -123,7 +129,7 @@ export function toFindings(result: ScanResult): Finding[] {
       severity,
       title: `${ch.name}: ${ch.detail}`,
       detail: ch.detail,
-      hint: `peep scan ${domain} --only dns`,
+      hint: `peep scan ${target} --only dns`,
     });
   }
 

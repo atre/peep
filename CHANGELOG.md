@@ -7,6 +7,14 @@
 - Unknown `--require-seo` check names and malformed `--expect-hreflang` entries are now fatal instead of silently passing.
 - An `--expect-hreflang` exemption is no longer scored: Hreflang is skipped at scan time (`seo.skipped`), and `check` notes `<route>: Hreflang exempt`.
 - `--require-email-auth` on an explicit `http://` target notes "not evaluated" instead of passing silently.
+- Fetch guard: a subresource on the target host is allowed whatever the target's port, so favicon/CSS/JS/font hashing works on `http://127.0.0.1:<port>`.
+- CSP `'self'` covers same-origin scripts on a `host:port` target (no more "Script(s) loaded from origin(s) not in CSP: 127.0.0.1").
+- Sitemap pages on a `host:port` target audit as `/path` routes, not absolute URLs.
+- `--pages all|N` on a local target (explicit `http://`, IP literal, `localhost`, `*.local`) rebases the robots sitemap, child sitemaps and page URLs onto the target, so a preview's production host is never fetched.
+- `.peeprc`/`fleet.yaml` `http://` entries scan over plain HTTP when every entry is `http://`; TLS connects to the target's own port.
+- Deliberate skips (`skipped …`) no longer count as errors in text output; they print under a separate `Skipped` heading (JSON `errors[]` unchanged). The fleet spoofable-email list honours explicit `http://` targets.
+- Finding hints keep an explicit `http://` scheme (`peep scan http://127.0.0.1:4321 --only security`).
+- An empty DNS section on an IP-literal target says `(IP literal — no DNS records)`.
 
 ### Ergonomics
 

@@ -1,6 +1,7 @@
 import * as tls from 'node:tls';
 import type { TlsResult } from '../types.js';
 import { withResolverWarning } from '../resolver.js';
+import { splitHostPort } from '../utils.js';
 
 /**
  * @param sniHost --host override: presented as the TLS SNI `servername` while
@@ -8,12 +9,13 @@ import { withResolverWarning } from '../resolver.js';
  *   cert/TLS posture as if it were the real production domain.
  */
 export async function scanTls(domain: string, timeout: number, sniHost?: string): Promise<TlsResult> {
+  const { host, port } = splitHostPort(domain);
   return new Promise((resolve, reject) => {
     const socket = tls.connect(
       {
-        host: domain,
-        port: 443,
-        servername: sniHost || domain,
+        host,
+        port,
+        servername: sniHost || host,
         rejectUnauthorized: false,
         timeout,
       },
