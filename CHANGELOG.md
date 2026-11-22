@@ -18,9 +18,16 @@
 - `peep diff` reports a changed page title and routes that appeared/disappeared (`<route>: route added|removed`).
 - `report` labels the per-site content score `content:`; a one-domain `correlate`/`report` prints `Isolation score: n/a` (JSON `skipped`) instead of 100/100.
 - `correlate`/`report` fold a host that redirects to another scanned host (e.g. `www` → apex) instead of scoring them as a pair.
+- JSON-LD: a typed node nested inside another (e.g. `ProfilePage.mainEntity` Person) with `sameAs` is its own entry, so profile links are no longer lost.
+- DKIM probes Zoho's `zmail` selector.
+- A `google-site-verification` TXT token is labelled `Google Search Console` (was `Google Workspace`).
+- A missing CAA record prints `CAA: none — any CA may issue certificates for this domain`.
+- WHOIS queries the registrable domain for `www.`/subdomain targets, and an empty `refer:` no longer reads the next line as the server.
+- `--pages` route blocks print the hreflang hint once.
 
 ### Ergonomics
 
+- `peep <command> --help` prints that command's usage + flags without running it.
 - `--expect-noindex <globs>` marks individual routes as noindex by design.
 - `check -v` lists the security checks that cost score.
 - `fleet [domain...]` scans the given domains instead of the `.peeprc` fleet.

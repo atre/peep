@@ -60,4 +60,4 @@ Every scan JSON carries `findings[]` in pulse's Finding shape (`scope: 'site'`, 
 2. `peep correlate` with the rest of the fleet — confirm no new cross-links.
 3. `peep check <domain> --cluster <cluster> --expect noindex` while still pre-launch, then the same command without the flag as the final go-live gate; archive a `peep report --out` snapshot for future `diff`.
 
-Source + full docs: `~/git/peep` (peep 0.3.0 — `peep --version` / `peep -v` prints the running version, always read from package.json).
+Source + full docs: `~/git/peep` (`peep --version` prints the running version, always read from package.json).

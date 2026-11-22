@@ -277,6 +277,28 @@ function extractEmails(html: string): string[] {
   return [...emails].slice(0, MAX_EMAILS);
 }
 
+function walkJsonLd(value: unknown, depth: number, out: JsonLdData[]): void {
+  if (depth > 5 || value === null || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (const el of value) walkJsonLd(el, depth + 1, out);
+    return;
+  }
+  const obj = value as Record<string, unknown>;
+  if (obj['@type']) {
+    const raw = Array.isArray(obj.sameAs) ? obj.sameAs : obj.sameAs ? [obj.sameAs] : [];
+    const sameAs = raw.filter((s: unknown): s is string => typeof s === 'string');
+    if (sameAs.length) {
+      out.push({
+        type: (obj['@type'] as JsonLdData['type']) ?? null,
+        name: (obj.name as JsonLdData['name']) ?? null,
+        url: (obj.url as JsonLdData['url']) ?? null,
+        sameAs,
+      });
+    }
+  }
+  for (const v of Object.values(obj)) walkJsonLd(v, depth + 1, out);
+}
+
 function extractJsonLd(html: string): JsonLdData[] {
   const results: JsonLdData[] = [];
   const re = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
@@ -296,6 +318,9 @@ function extractJsonLd(html: string): JsonLdData[] {
           url: item.url ?? null,
           sameAs: sameAs.filter((s: unknown) => typeof s === 'string'),
         });
+        for (const [key, value] of Object.entries(item)) {
+          if (key !== '@context') walkJsonLd(value, 1, results);
+        }
       }
     } catch {
       // Malformed JSON-LD — skip

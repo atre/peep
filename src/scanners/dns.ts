@@ -49,6 +49,7 @@ export const DKIM_SELECTORS = [
   'mandrill',
   'mailjet',
   'protonmail',
+  'zmail',
 ];
 
 /** Multi-part public suffixes treated as one label when deriving the org

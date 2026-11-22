@@ -403,7 +403,7 @@ export const ANALYTICS_EXTRACTORS: AnalyticsExtractor[] = [
 
 // DNS-based verification records that link domains to accounts
 export const DNS_VERIFICATION_PATTERNS = [
-  { name: 'Google Workspace', pattern: /google-site-verification=([A-Za-z0-9_-]+)/ },
+  { name: 'Google Search Console', pattern: /google-site-verification=([A-Za-z0-9_-]+)/ },
   { name: 'Facebook Domain', pattern: /facebook-domain-verification=([a-z0-9]+)/ },
   { name: 'Bing Webmaster', pattern: /msvalidate\.01=([A-F0-9]+)/i },
   { name: 'Yandex Webmaster', pattern: /yandex-verification:\s*([a-f0-9]+)/i },

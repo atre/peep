@@ -23,6 +23,7 @@ const BOOLEAN_FLAGS = new Set([
   'quiet',
   'json',
   'brief',
+  'help',
 ]);
 
 /** Short flags that never take a value (mirrors BOOLEAN_FLAGS after shortMap expansion). */
@@ -105,57 +106,7 @@ export function parseArgs(argv: string[]): CliArgs {
   return { command, domains, flags };
 }
 
-export function printHelp(): void {
-  console.log(`
-peep — Fleet OPSEC scanner
-
-Fingerprint detection, grey-red classification, and cross-site correlation
-for a fleet of domains. Detects shared analytics IDs, favicon hashes,
-TLS SAN overlap, WHOIS registrant matches, and more.
-
-USAGE
-  peep <command> [domains...] [flags]
-
-COMMANDS
-  scan <domain...>        Scan one or more domains (full fingerprint report)
-  fleet [domain...]       Scan the given domains (else the .peeprc fleet), plus a
-                          deploy-gate rollup ("same check fails on N/10
-                          domains") using check's own gate flags below
-  correlate [domain...]   Scan fleet + compute cross-site correlation matrix
-                          (accepts domains as args, or uses .peeprc fleet config)
-  classify [domain...]    Grey-red content classification (fleet if no args)
-  report                  Full fleet audit — scan + correlate + write report
-  diff <fileA> <fileB>    Compare two scan/report JSON outputs
-  check <domain>          Deploy-gate check (exit 0=pass, 1=fail)
-  version                 Print version
-  help                    Show this help
-
-SCANNERS
-  dns        A/AAAA/MX/TXT/NS/CNAME records
-  http       Status, headers, timing, redirects, cookies
-  tls        Certificate issuer, SAN, protocol, cipher, expiry
-  whois      Registrar, registrant, dates (+ RDAP fallback)
-  html       Title, meta/OG/Twitter card tags, JSON-LD/structured data,
-             structure hashes, comments, form/booking endpoints
-  analytics  GA4, GTM, AdSense, Umami, Clarity, Plausible, Hotjar, etc.
-  assets     Favicon hash, CSS/JS hashes, fonts (including CSS @font-face),
-             images (img + SVG + background-image)
-  robots     robots.txt, ads.txt, security.txt, humans.txt, sitemaps,
-             sitemap content hash
-  content    Adult keyword scoring, affiliate/ad network detection
-  security   Security headers score (HSTS, CSP, X-Frame-Options, etc.),
-             CORS wildcard, HTML comments OPSEC, CSP script allowlist
-  tech       Stack detection (Next.js, WordPress, Tailwind, Cloudflare,
-             NEL, etc.)
-
-DERIVED SCORES (selectable via --only)
-  security   Security-header score (a real scanner; also shown in reports)
-  seo        SEO score derived from html + robots. Selecting --only seo runs
-             those source scanners and the derivation. Under a partial --only,
-             checks whose source scanner didn't run are reported as
-             "not evaluated", never as failing.
-
-FLAGS
+const FLAGS_HELP = `FLAGS
   --format, -f <fmt>     Output format: text or json (default: text)
   --json, -j             Shorthand for --format json (fleet-standard spelling)
   --out, -o <file>       Write output to file (scan/classify: always JSON;
@@ -241,7 +192,73 @@ FLAGS
                           looksy/texter/trusty: domains: [...], pages: [...],
                           locales: [...], viewports: [...] (peep uses only
                           domains + pages). An explicit .peeprc domains list
-                          always wins; --pages always wins over fleet.yaml.
+                          always wins; --pages always wins over fleet.yaml.`;
+
+const USAGE_LINES: Record<string, string> = {
+  scan: 'Usage: peep scan <domain...> [flags]   Full fingerprint report for one or more domains',
+  fleet: 'Usage: peep fleet [domain...] [flags]   Scan the given domains (else the .peeprc fleet) + deploy-gate rollup',
+  correlate: 'Usage: peep correlate [domain...] [flags]   Scan + cross-site correlation matrix',
+  classify: 'Usage: peep classify [domain...] [flags]   Grey-red content classification',
+  report: 'Usage: peep report [domain...] [flags]   Full fleet audit — scan + correlate',
+  diff: 'Usage: peep diff <fileA> <fileB> [flags]   Compare two scan/report JSON outputs',
+  check: 'Usage: peep check <domain> [flags]   Deploy gate: exit 0 = pass, 1 = fail',
+};
+
+export function commandHelp(command: string): string | null {
+  return USAGE_LINES[command] ? `${USAGE_LINES[command]}\n\n${FLAGS_HELP}` : null;
+}
+
+export function printHelp(): void {
+  console.log(`
+peep — Fleet OPSEC scanner
+
+Fingerprint detection, grey-red classification, and cross-site correlation
+for a fleet of domains. Detects shared analytics IDs, favicon hashes,
+TLS SAN overlap, WHOIS registrant matches, and more.
+
+USAGE
+  peep <command> [domains...] [flags]
+
+COMMANDS
+  scan <domain...>        Scan one or more domains (full fingerprint report)
+  fleet [domain...]       Scan the given domains (else the .peeprc fleet), plus a
+                          deploy-gate rollup ("same check fails on N/10
+                          domains") using check's own gate flags below
+  correlate [domain...]   Scan fleet + compute cross-site correlation matrix
+                          (accepts domains as args, or uses .peeprc fleet config)
+  classify [domain...]    Grey-red content classification (fleet if no args)
+  report                  Full fleet audit — scan + correlate + write report
+  diff <fileA> <fileB>    Compare two scan/report JSON outputs
+  check <domain>          Deploy-gate check (exit 0=pass, 1=fail)
+  version                 Print version
+  help                    Show this help
+
+SCANNERS
+  dns        A/AAAA/MX/TXT/NS/CNAME records
+  http       Status, headers, timing, redirects, cookies
+  tls        Certificate issuer, SAN, protocol, cipher, expiry
+  whois      Registrar, registrant, dates (+ RDAP fallback)
+  html       Title, meta/OG/Twitter card tags, JSON-LD/structured data,
+             structure hashes, comments, form/booking endpoints
+  analytics  GA4, GTM, AdSense, Umami, Clarity, Plausible, Hotjar, etc.
+  assets     Favicon hash, CSS/JS hashes, fonts (including CSS @font-face),
+             images (img + SVG + background-image)
+  robots     robots.txt, ads.txt, security.txt, humans.txt, sitemaps,
+             sitemap content hash
+  content    Adult keyword scoring, affiliate/ad network detection
+  security   Security headers score (HSTS, CSP, X-Frame-Options, etc.),
+             CORS wildcard, HTML comments OPSEC, CSP script allowlist
+  tech       Stack detection (Next.js, WordPress, Tailwind, Cloudflare,
+             NEL, etc.)
+
+DERIVED SCORES (selectable via --only)
+  security   Security-header score (a real scanner; also shown in reports)
+  seo        SEO score derived from html + robots. Selecting --only seo runs
+             those source scanners and the derivation. Under a partial --only,
+             checks whose source scanner didn't run are reported as
+             "not evaluated", never as failing.
+
+${FLAGS_HELP}
 
 EXIT CODES
   0  All clear

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { WhoisResult } from '../types.js';
+import { orgDomain } from './dns.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -29,14 +30,23 @@ const RDAP_ONLY_TLDS = new Set([
   'dev', 'app', 'page', 'new', 'day', 'how', 'soy', 'foo', 'zip', 'mov', 'nexus',
 ]);
 
+export function whoisTarget(domain: string): string {
+  return orgDomain(domain) ?? domain;
+}
+
+export function extractReferServer(raw: string): string | null {
+  return /^refer:[ \t]*(\S+)[ \t]*$/im.exec(raw)?.[1] ?? null;
+}
+
 export async function scanWhois(domain: string): Promise<WhoisResult> {
-  const tld = domain.split('.').pop()?.toLowerCase() ?? '';
+  const target = whoisTarget(domain);
+  const tld = target.split('.').pop()?.toLowerCase() ?? '';
   const reasons: string[] = [];
 
   // Try traditional WHOIS first
   let raw: string;
   try {
-    raw = await queryWhois(domain);
+    raw = await queryWhois(target);
   } catch (e) {
     raw = '';
     reasons.push(whoisFailureReason(e));
@@ -47,12 +57,12 @@ export async function scanWhois(domain: string): Promise<WhoisResult> {
   // If we only got TLD-level data, try fallback approaches
   if (!parsed.registrar && !parsed.createdDate) {
     // Try refer: field
-    const refer = extract(raw, /refer:\s*(\S+)/i);
+    const refer = extractReferServer(raw);
     const server = refer || WHOIS_SERVERS[tld];
 
     if (server) {
       try {
-        const followUp = await queryWhois(domain, server);
+        const followUp = await queryWhois(target, server);
         const followParsed = parseWhois(followUp);
         if (followParsed.registrar || followParsed.createdDate) {
           raw = followUp;
@@ -67,7 +77,7 @@ export async function scanWhois(domain: string): Promise<WhoisResult> {
     // Try RDAP for TLDs that don't have WHOIS (e.g. .dev, .app)
     if (RDAP_ONLY_TLDS.has(tld) || !parsed.registrar) {
       try {
-        const rdapResult = await queryRdap(RDAP_BOOTSTRAP, domain);
+        const rdapResult = await queryRdap(RDAP_BOOTSTRAP, target);
         if (rdapResult.registrar || rdapResult.createdDate) {
           return withExpiresIn({ ...rdapResult, raw: rdapResult.raw || raw });
         }

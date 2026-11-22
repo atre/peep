@@ -31,6 +31,15 @@ import {
 } from '../utils.js';
 
 /** Explains an empty DNS section for IP-literal targets (with or without port). */
+export function pageHreflangLine(p: PageAudit): string | null {
+  if (p.hreflang.length) return `hreflang (${p.hreflang.length}): ${p.hreflang.map((h) => h.lang).join(', ')}`;
+  return p.seoIssues.some((ch) => ch.name === 'Hreflang') ? null : 'hreflang: none';
+}
+
+export function dnsCaaLine(caa: string[]): string {
+  return caa.length ? `CAA: ${caa.join(', ')}` : 'CAA: none — any CA may issue certificates for this domain';
+}
+
 export function dnsSectionNote(domain: string): string | null {
   try {
     return isIP(new URL(`http://${domain}`).hostname.replace(/^\[|\]$/g, '')) !== 0 ? '(IP literal — no DNS records)' : null;
@@ -287,7 +296,8 @@ function printScanResult(
     if (result.dns.ns.length) console.log(`    NS: ${result.dns.ns.join(', ')}`);
     if (result.dns.txt.length) console.log(`    TXT: ${result.dns.txt.join(', ')}`);
     if (result.dns.cname.length) console.log(`    CNAME: ${result.dns.cname.join(', ')}`);
-    if (result.dns.caa?.length) console.log(`    CAA: ${result.dns.caa.join(', ')}`);
+    if (result.dns.caa?.length) console.log(`    ${dnsCaaLine(result.dns.caa)}`);
+    else if (!dnsSectionNote(result.domain)) console.log(`    ${c('yellow', '~')} ${dnsCaaLine([])}`);
     const email = emailAuthChecks(result.dns, isExplicitHttpTarget(result));
     if (email) {
       for (const e of email) {
@@ -640,16 +650,8 @@ function printScanResult(
       if (p.title) console.log(`      Title: ${p.title.slice(0, 70)}`);
       if (p.htmlLang) console.log(`      Lang: ${p.htmlLang}`);
       if (p.canonicalUrl) console.log(`      Canonical: ${shortenUrl(p.canonicalUrl)}`);
-      if (p.hreflang.length) {
-        console.log(
-          `      hreflang (${p.hreflang.length}): ${p.hreflang.map((h) => h.lang).join(', ')}`,
-        );
-      } else {
-        const hreflangCheck = p.seoIssues.find((ch) => ch.name === 'Hreflang');
-        console.log(
-          `      ${c('yellow', hreflangCheck ? `hreflang: ${hreflangCheck.detail}` : 'hreflang: none')}`,
-        );
-      }
+      const hl = pageHreflangLine(p);
+      if (hl) console.log(`      ${p.hreflang.length ? hl : c('yellow', hl)}`);
       if (p.formEndpoints.length) {
         console.log(`      Form endpoints: ${p.formEndpoints.map(shortenUrl).join(', ')}`);
       }

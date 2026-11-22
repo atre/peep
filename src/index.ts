@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { parseArgs, printHelp, printVersion } from './cli.js';
+import { parseArgs, printHelp, printVersion, commandHelp } from './cli.js';
 import { loadConfig } from './config.js';
 import { loadFleetFile } from './fleet-config.js';
 import { cmdScan } from './commands/scan.js';
@@ -75,6 +75,14 @@ async function main(): Promise<void> {
     });
   }
 
+  if (flags.help === true) {
+    const h = commandHelp(command);
+    if (h) {
+      console.log(h);
+      process.exit(0);
+    }
+  }
+
   switch (command) {
     case 'scan':
       if (normalizedDomains.length === 0) {
@@ -108,7 +116,7 @@ async function main(): Promise<void> {
 
     case 'check':
       if (normalizedDomains.length === 0) {
-        console.error('Usage: peep check <domain> [--cluster clean|adult]\n');
+        console.error(`${commandHelp('check')}\n`);
         process.exit(1);
       }
       await cmdCheck(normalizedDomains[0], config, flags);
