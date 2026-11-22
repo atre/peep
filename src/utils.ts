@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import type { DnsResult, ScanningConfig, ScanResult } from './types.js';
 import { DKIM_SELECTORS } from './scanners/dns.js';
 
+export function routeMatchesGlob(route: string, glob: string): boolean { return glob.endsWith('*') ? route.startsWith(glob.slice(0, -1)) : route === glob; }
+
 /** Write `content` to `outFile` (resolved against cwd) and return the absolute path.
  *  Shared by every command that supports --out so the flag isn't a per-command no-op. */
 export function writeOutputFile(outFile: string, content: string): string {

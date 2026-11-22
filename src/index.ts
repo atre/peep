@@ -85,7 +85,7 @@ async function main(): Promise<void> {
       break;
 
     case 'fleet':
-      await cmdFleet(config, flags);
+      await cmdFleet(config, flags, normalizedDomains);
       break;
 
     case 'correlate':

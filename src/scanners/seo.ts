@@ -30,6 +30,8 @@ interface SeoInput {
    *  never going to earn a rich snippet, so `--min-seo` shouldn't force schema
    *  onto it. Optional — when omitted, Structured Data scores normally. */
   route?: string;
+  /** --expect-hreflang matched this route: Hreflang is skipped, not scored. */
+  hreflangExpectedNone?: boolean;
 }
 
 /** Path segments that mark a legal/utility page, where Structured Data isn't
@@ -196,7 +198,7 @@ export function scanSeo(input: SeoInput): SeoResult {
 
     // ── Hreflang ── (derived from the HTML <head>, so gated with the HTML checks;
     // skipped on noindex pages — doesn't apply)
-    if (!noindex) {
+    if (!noindex && !input.hreflangExpectedNone) {
       const hreflangWeight = 5;
       maxPoints += hreflangWeight;
       if (input.hasHreflang) {
@@ -266,6 +268,7 @@ export function scanSeo(input: SeoInput): SeoResult {
     skipped = ['Structured Data'];
     skipReasons = { 'Structured Data': 'legal/utility page — schema not expected' };
   }
+  if (input.hreflangExpectedNone && htmlScanned && !noindex) { skipped = [...(skipped ?? []), 'Hreflang']; skipReasons = { ...(skipReasons ?? {}), Hreflang: 'expected none (--expect-hreflang)' }; }
   return {
     score, checks, evaluated: checks.length, total: SEO_TOTAL_CHECKS,
     ...(skipped ? { skipped } : {}),
@@ -274,4 +277,5 @@ export function scanSeo(input: SeoInput): SeoResult {
 }
 
 /** Checks a full scan evaluates: 9 HTML-derived + 2 robots-derived + HTTPS. */
+export const SEO_CHECK_NAMES: string[] = ['Title', 'Meta Description', 'Canonical URL', 'Open Graph', 'Twitter Card', 'Language', 'Viewport', 'Structured Data', 'Hreflang', 'robots.txt', 'Sitemap', 'HTTPS'];
 export const SEO_TOTAL_CHECKS = 12;

@@ -393,14 +393,17 @@ function isOriginAllowedByCsp(
   if (cspOrigins.allowsAll) return true;
 
   let hostname: string;
+  let hostWithPort: string;
   try {
-    hostname = new URL(scriptUrl, `https://${domain}`).hostname.toLowerCase();
+    const u = new URL(scriptUrl, `https://${domain}`);
+    hostname = u.hostname.toLowerCase();
+    hostWithPort = u.host.toLowerCase();
   } catch {
     return true; // Can't parse — don't flag
   }
 
   // 'self' matches same domain
-  if (cspOrigins.hasSelf && hostname === domain) return true;
+  if (cspOrigins.hasSelf && (hostname === domain.toLowerCase() || hostWithPort === domain.toLowerCase())) return true;
 
   for (const origin of cspOrigins.origins) {
     if (origin === hostname) return true;

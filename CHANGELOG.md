@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Wrong or misleading output fixed
+
+- Unknown `--require-seo` check names and malformed `--expect-hreflang` entries are now fatal instead of silently passing.
+- An `--expect-hreflang` exemption is no longer scored: Hreflang is skipped at scan time (`seo.skipped`), and `check` notes `<route>: Hreflang exempt`.
+- `--require-email-auth` on an explicit `http://` target notes "not evaluated" instead of passing silently.
+
+### Ergonomics
+
+- `--expect-noindex <globs>` marks individual routes as noindex by design.
+- `check -v` lists the security checks that cost score.
+- `fleet [domain...]` scans the given domains instead of the `.peeprc` fleet.
+
 ## 0.5.0 — 2026-11-10
 
 Findings contract round plus `--pages all`. JSON consumers: the two envelope changes under Breaking and Ergonomics take effect with this version — the README "JSON output" section now says since when each shape holds.

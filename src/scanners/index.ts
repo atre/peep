@@ -12,7 +12,7 @@ import { scanSecurity, annotateHostDefaults } from './security.js';
 import { scanSeo } from './seo.js';
 import { scanTech } from './tech.js';
 import type { ScanResult, ScanningConfig, RobotsResult, PageAudit, HreflangAlternate, AnalyticsResult } from '../types.js';
-import { collectExposedIdentifiers, EXPLICIT_HTTP_TARGET_SKIP_REASON, origin, DEFAULT_PAGES_LIMIT } from '../utils.js';
+import { collectExposedIdentifiers, EXPLICIT_HTTP_TARGET_SKIP_REASON, origin, DEFAULT_PAGES_LIMIT, routeMatchesGlob } from '../utils.js';
 import { mapConcurrent } from '../concurrency.js';
 import { toFindings } from '../findings.js';
 
@@ -30,6 +30,7 @@ export interface ScanOptions {
   allPages?: boolean;
   /** Cap for allPages routes; default DEFAULT_PAGES_LIMIT. */
   pagesLimit?: number;
+  expectHreflang?: Array<{ glob: string; value: 'none' }>;
 }
 
 export const KNOWN_SCANNERS = ['dns', 'http', 'tls', 'whois', 'html', 'analytics', 'assets', 'robots', 'content', 'security', 'tech'] as const;
@@ -295,7 +296,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   if (pageRoutes.length) {
     try {
       const siteHreflang = [...new Set((htmlBody ? extractHreflang(htmlBody) : []).map((h) => h.lang))];
-      const { audits, analytics: pageAnalytics } = await auditPages(domain, pageRoutes, result.robots, opts.config, result.analytics != null, siteHreflang);
+      const { audits, analytics: pageAnalytics } = await auditPages(domain, pageRoutes, result.robots, opts.config, result.analytics != null, siteHreflang, opts.expectHreflang ?? []);
       result.pageAudits = audits;
       if (result.analytics) for (const a of pageAnalytics) mergeAnalytics(result.analytics, a);
       if (result.html) {
@@ -353,6 +354,7 @@ async function auditPages(
   config: ScanningConfig,
   wantAnalytics = true,
   siteHreflang: string[] = [],
+  expectHreflang: Array<{ glob: string; value: 'none' }> = [],
 ): Promise<{ audits: PageAudit[]; analytics: AnalyticsResult[] }> {
   const analytics: AnalyticsResult[] = [];
   const audits = await mapConcurrent(routes, PAGE_AUDIT_CONCURRENCY, async (route) => {
@@ -385,6 +387,7 @@ async function auditPages(
         htmlScanned: true,
         robotsScanned: robots != null,
         noindex: isNoindex,
+        hreflangExpectedNone: expectHreflang.some((e) => routeMatchesGlob(route, e.glob)),
         route,
       });
 
@@ -416,7 +419,7 @@ export function sitemapUrlsToRoutes(urls: string[], domain: string): string[] {
     let route: string;
     try {
       const u = new URL(raw);
-      route = u.hostname === domain ? `${u.pathname || '/'}${u.search}` : raw;
+      route = (u.host === domain || u.hostname === domain) ? `${u.pathname || '/'}${u.search}` : raw;
     } catch {
       continue;
     }

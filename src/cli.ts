@@ -118,7 +118,7 @@ USAGE
 
 COMMANDS
   scan <domain...>        Scan one or more domains (full fingerprint report)
-  fleet                   Scan all domains in .peeprc fleet config, plus a
+  fleet [domain...]       Scan the given domains (else the .peeprc fleet), plus a
                           deploy-gate rollup ("same check fails on N/10
                           domains") using check's own gate flags below
   correlate [domain...]   Scan fleet + compute cross-site correlation matrix
@@ -178,10 +178,10 @@ FLAGS
                           it they correlate homepage markup only, so an identifier
                           that lives on a subpage (a form or booking id on /contact)
                           is never compared across domains.
-  -v                     Verbose output (show scanner timing, raw data,
-                          hash values in correlation findings, and — on
-                          fleet — full per-domain deploy-gate failures below
-                          the "same check fails on N/10 domains" rollup)
+  -v                     Verbose: check — one line per security check below good
+                          (what costs the score); fleet — full per-domain gate
+                          failures below the rollup; correlate/report — hash
+                          values in correlation findings
   -q                     Quiet output (suppress per-domain lines, show summary only)
   --brief                Red-only output for gate/hook use: at most 10 lines
                           per domain — missing/bad checks, HTTP errors,
@@ -203,6 +203,7 @@ FLAGS
                           * = prefix match) are expected to have no hreflang
                           (deliberately untranslated) and are exempted from
                           --require-seo Hreflang / --min-seo on that check
+  --expect-noindex <g>   check/fleet: comma-separated route globs (trailing * = prefix) that are noindex by design, e.g. "/404*,/drafts/*" — a NOINDEX on those routes is a note, not a failure
   --expect <state>       check/fleet: --expect noindex (aliases: --prelaunch,
                           --allow-noindex, --stage pre-launch)
                           converts a noindex failure into a PASS annotated

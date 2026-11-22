@@ -104,15 +104,19 @@ export function buildFleetScanOptions(
     pageRoutes,
     allPages,
     pagesLimit,
+    expectHreflang: buildCheckGateOptions(flags).expectHreflang,
   };
 }
+
+export function resolveFleetDomains(config: PeepConfig, positional: string[]): string[] { return positional.length > 0 ? positional : config.fleet.domains; }
 
 export async function cmdFleet(
   config: PeepConfig,
   flags: Record<string, string | boolean>,
+  positional: string[] = [],
 ): Promise<ScanResult[]> {
   const format = (flags.format as OutputFormat) || 'text';
-  const domains = config.fleet.domains;
+  const domains = resolveFleetDomains(config, positional);
   const scanConfig = resolveScanningConfig(flags, config.scanning);
   const quiet = flags.quiet === true || flags.brief === true; // --brief implies -q: summary blocks only
   const verbose = flags.verbose === true;

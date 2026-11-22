@@ -151,7 +151,7 @@ peep check example.com --cluster clean
 | `--pages-limit <n>` | | Raise the `--pages all` cap (default 100) |
 
 > **`--pages` is per invocation.** `report`, `correlate` and `fleet` without `--pages` correlate homepage markup only — an identifier that lives on a subpage (a form or booking id on `/contact`) is never compared across domains, even if an earlier `scan --pages` saw it. Pass it to them too: `peep report --pages 5`.
-| | `-v` | Verbose output (scanner timing + raw data sections) |
+| | `-v` | Verbose output — `check`: one line per security check below *good*; `fleet`: per-domain gate failures; `correlate`/`report`: hash values in findings |
 | | `-q` | Quiet output (suppress per-domain lines, show summary only) |
 | `--brief` | | Red-only output for gates/hooks: ≤ 10 lines per domain — missing/bad checks, HTTP errors, NOINDEX, scan errors; no good/warning lines. Implies `-q`. Works on `scan`, `check`, `fleet` |
 | `--lang <xx>` | | Send `Accept-Language: <xx>` on every fetch (incl. `--pages`). Default sends **no** `Accept-Language` at all (matches Googlebot) — a hardcoded `en-US` would audit a DE-default store's EN variant. The header actually sent is printed under `HTTP` |
@@ -163,6 +163,7 @@ peep check example.com --cluster clean
 | `--min-seo <n>` | | `check` only. Fail if the SEO score of the root page or any `--pages` route is below `n` |
 | `--require-seo <checks>` | | `check` only. Comma-separated SEO check names that must rate *good* on the root page and every `--pages` route, e.g. `"Open Graph,Canonical URL"` |
 | `--expect-hreflang <g>` | | `check` only. Comma-separated `glob:none` pairs, e.g. `/blog/*:none` — routes matching the glob (trailing `*` = prefix match) are deliberately untranslated and exempt from the Hreflang check under `--require-seo` / `--min-seo` |
+| `--expect-noindex <g>` | | `check` only. Comma-separated route globs (trailing `*` = prefix) that are noindex by design, e.g. `/404*` — a NOINDEX there is a note, not a failure; the site-wide switch stays `--expect noindex` |
 | `--expect <state>` | | `check` only. `--expect noindex` (aliases `--prelaunch`, `--allow-noindex`, `--stage pre-launch`) converts a noindex failure into a PASS annotated `noindex (declared pre-launch)` — for a site that's public for a payment-provider review but deliberately kept noindex until go-live. Must be passed explicitly per invocation, never a `.peeprc` default, so it can't mask a forgotten noindex after launch |
 | `--dns <server>` | | Pin DNS resolution to this server (e.g. `1.1.1.1`) instead of the OS resolver — see [DNS Resolution](#dns-resolution) |
 

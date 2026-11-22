@@ -16,7 +16,9 @@ import {
   emailAuthChecks,
   dmarcFixSuggestion,
   isExplicitHttpTarget,
+  routeMatchesGlob,
 } from '../utils.js';
+import { SEO_CHECK_NAMES } from '../scanners/seo.js';
 import { seoHeadline } from './scan.js';
 
 const DEFAULT_SECURITY_THRESHOLD = 50;
@@ -47,6 +49,8 @@ export interface CheckGateOptions {
    *  untranslated); their "Hreflang" check is dropped from `failing` before
    *  --require-seo / --min-seo evaluation instead of flagging it every run. */
   expectHreflang?: Array<{ glob: string; value: 'none' }>;
+  /** --expect-noindex /404*,/blog/toolkit/ — routes expected to be noindex (per route, not site-wide). */
+  expectNoindexRoutes?: string[];
 }
 
 export interface CheckGateResult {
@@ -164,11 +168,7 @@ export function evaluateCheck(
       }
       const expectHreflang = opts.expectHreflang ?? [];
       const hreflangExpectedNone = (route: string) =>
-        expectHreflang.some(
-          (e) =>
-            e.value === 'none' &&
-            (e.glob.endsWith('*') ? route.startsWith(e.glob.slice(0, -1)) : route === e.glob),
-        );
+        expectHreflang.some((e) => e.value === 'none' && routeMatchesGlob(route, e.glob));
       for (const t of targets) {
         const failing = hreflangExpectedNone(t.label)
           ? t.failing.filter((f) => f.name !== 'Hreflang')
@@ -185,6 +185,7 @@ export function evaluateCheck(
           }
         }
       }
+      for (const p of scanResult.pageAudits ?? []) if (p.ok && p.hreflang.length === 0 && hreflangExpectedNone(p.route)) notes.push(`${p.route}: Hreflang exempt (--expect-hreflang)`);
     }
   }
 
@@ -197,6 +198,8 @@ export function evaluateCheck(
       failures.push(
         `Route ${p.route} ${p.statusCode ? `returned HTTP ${p.statusCode}` : 'unreachable'}`,
       );
+    } else if (p.isNoindex && (opts.expectNoindexRoutes ?? []).some((g) => routeMatchesGlob(p.route, g))) {
+      notes.push(`${p.route}: noindex (expected by --expect-noindex)`);
     } else if (p.isNoindex && !opts.expectNoindex) {
       failures.push(`Route ${p.route} is NOINDEX — remove noindex before deploying`);
     } else if (p.isNoindex) {
@@ -208,6 +211,8 @@ export function evaluateCheck(
   if (opts.requireEmailAuth) {
     if (!ran('dns')) {
       notes.push('email auth not checked (dns excluded by --only)');
+    } else if (isExplicitHttpTarget(scanResult)) {
+      notes.push('email auth not evaluated (explicit http:// target — SPF/DMARC need a real domain)');
     } else {
       const checks = emailAuthChecks(scanResult.dns, isExplicitHttpTarget(scanResult));
       if (!checks) {
@@ -283,16 +288,36 @@ export function buildCheckGateOptions(flags: Record<string, string | boolean>): 
   const minSeoScore = Number.isFinite(rawSeo) ? rawSeo : null;
   const requiredSeoChecks =
     typeof flags['require-seo'] === 'string' ? String(flags['require-seo']).split(',') : [];
+  for (const n of requiredSeoChecks) {
+    const name = n.trim();
+    if (name !== '' && !SEO_CHECK_NAMES.some((k) => k.toLowerCase() === name.toLowerCase())) {
+      throw new Error(`unknown --require-seo check: ${name} (known: ${SEO_CHECK_NAMES.join(', ')})`);
+    }
+  }
   const requireEmailAuth = flags['require-email-auth'] === true;
   const expectHreflang =
     typeof flags['expect-hreflang'] === 'string'
       ? String(flags['expect-hreflang'])
           .split(',')
+          .filter((entry) => entry.trim() !== '')
           .map((entry) => {
             const [glob, value] = entry.split(':');
-            return { glob: (glob ?? '').trim(), value: (value ?? '').trim() as 'none' };
+            const g = (glob ?? '').trim();
+            const v = (value ?? '').trim();
+            if (!g || v !== 'none') {
+              throw new Error(
+                `invalid --expect-hreflang entry "${entry.trim()}" — expected <glob>:none, e.g. /blog/*:none`,
+              );
+            }
+            return { glob: g, value: 'none' as const };
           })
-          .filter((e) => e.glob && e.value === 'none')
+      : [];
+  if (flags['expect-noindex'] === true) {
+    throw new Error('--expect-noindex needs a route list, e.g. "/404*" — use --expect noindex for the whole site');
+  }
+  const expectNoindexRoutes =
+    typeof flags['expect-noindex'] === 'string'
+      ? String(flags['expect-noindex']).split(',').map((s) => s.trim()).filter(Boolean)
       : [];
 
   return {
@@ -305,7 +330,12 @@ export function buildCheckGateOptions(flags: Record<string, string | boolean>): 
     requiredSeoChecks,
     requireEmailAuth,
     expectHreflang,
+    expectNoindexRoutes,
   };
+}
+
+export function securityBreakdownLines(r: ScanResult): string[] {
+  return (r.security?.headers ?? []).filter((h) => h.rating !== 'good').map((h) => `${h.rating === 'warning' ? '~' : '-'} ${h.name}: ${h.detail}`);
 }
 
 export async function cmdCheck(
@@ -343,6 +373,7 @@ export async function cmdCheck(
     pageRoutes,
     allPages,
     pagesLimit,
+    expectHreflang: gateOpts.expectHreflang,
   });
 
   if (format === 'text' && !brief) {
@@ -420,6 +451,7 @@ export async function cmdCheck(
   console.log(
     `  Content: ${adultStatus}  |  Index: ${indexStatus}  |  Security: ${secStatus}${seoStatus}`,
   );
+  if (flags.verbose === true) for (const line of securityBreakdownLines(scanResult)) console.log(`    ${line}`);
   if (scanResult.pageAudits?.length) {
     const routes = scanResult.pageAudits.map((p) => {
       if (!p.ok) return c('red', `${p.route} ✗`);

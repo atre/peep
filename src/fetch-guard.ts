@@ -124,7 +124,10 @@ export async function isFetchAllowed(
   const host = url.hostname.replace(/^\[|\]$/g, ''); // unwrap IPv6 literal brackets
 
   // Same host as the scan target: already trusted by virtue of being the target.
-  if (host.toLowerCase() === targetHost.toLowerCase()) return { allowed: true };
+  let targetHostname = targetHost;
+  try { targetHostname = new URL(`http://${targetHost}`).hostname; } catch { /* keep raw */ }
+  targetHostname = targetHostname.replace(/^\[|\]$/g, '');
+  if (host.toLowerCase() === targetHostname.toLowerCase()) return { allowed: true };
 
   if (isIP(host)) {
     return isPrivateAddress(host)
