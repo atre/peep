@@ -51,6 +51,10 @@ async function doFetch(url: string, config: ScanningConfig, timeoutMs: number): 
  *  kept short — worst case ≈ timeout + 10 s instead of 2 × timeout. */
 export const HTTP_FALLBACK_TIMEOUT_CAP_MS = 10_000;
 
+/** The cap actually applied (http fallback, robots' sequential sitemap wait).
+ *  Mutable only so tests can shrink it to milliseconds; nothing else writes it. */
+export const httpFallbackCap = { ms: HTTP_FALLBACK_TIMEOUT_CAP_MS };
+
 /** `25000` → `25s`, `150` → `0.15s`. */
 export function formatSeconds(ms: number): string {
   return `${Number((ms / 1000).toFixed(3))}s`;
@@ -85,7 +89,7 @@ export function asHttpTimeout(e: unknown, url: string, timeoutMs: number): HttpT
 
 /** Timeout for the http:// fallback after the https attempt failed with `firstError`. */
 export function fallbackTimeoutMs(timeoutMs: number, firstError: unknown): number {
-  return firstError instanceof HttpTimeoutError ? Math.min(HTTP_FALLBACK_TIMEOUT_CAP_MS, timeoutMs) : timeoutMs;
+  return firstError instanceof HttpTimeoutError ? Math.min(httpFallbackCap.ms, timeoutMs) : timeoutMs;
 }
 
 function rawFetchWithHostOverride(url: string, config: ScanningConfig, timeoutMs: number): Promise<Response> {

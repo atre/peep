@@ -160,10 +160,10 @@ peep check example.com --cluster clean
 | `--min-score <n>` | | Minimum security score for `check` command (default: 50) |
 | `--require-security-txt` | | Fail `check` if `security.txt` is absent or its fetch failed |
 | `--require-email-auth` | | Fail `check` unless SPF is published with a `-all`/`~all` terminal and DMARC with `p=quarantine\|reject` — a transactional-mail domain without them is spoofable and lands in spam |
-| `--min-seo <n>` | | `check` only. Fail if the SEO score of the root page or any `--pages` route is below `n` |
-| `--require-seo <checks>` | | `check` only. Comma-separated SEO check names that must rate *good* on the root page and every `--pages` route, e.g. `"Open Graph,Canonical URL"`. A required `robots.txt`/`Sitemap` whose fetch failed also fails |
-| `--expect-hreflang <g>` | | `check` only. Comma-separated `glob:none` pairs, e.g. `/blog/*:none` — routes matching the glob (trailing `*` = prefix match) are deliberately untranslated and exempt from the Hreflang check under `--require-seo` / `--min-seo` |
-| `--expect-noindex <g>` | | `check` only. Comma-separated route globs (trailing `*` = prefix) that are noindex by design, e.g. `/404*` — a NOINDEX there is a note, not a failure; the site-wide switch stays `--expect noindex` |
+| `--min-seo <n>` | | `check`/`fleet`. Fail if the SEO score of the root page or any `--pages` route is below `n` |
+| `--require-seo <checks>` | | `check`/`fleet`. Comma-separated SEO check names that must rate *good* on the root page and every `--pages` route, e.g. `"Open Graph,Canonical URL"`. A required `robots.txt`/`Sitemap` whose fetch failed also fails |
+| `--expect-hreflang <g>` | | `check`/`fleet`. Comma-separated `glob:none` pairs, e.g. `/blog/*:none` — routes matching the glob (trailing `*` = prefix match) are deliberately untranslated and exempt from the Hreflang check under `--require-seo` / `--min-seo` |
+| `--expect-noindex <g>` | | `check`/`fleet`. Comma-separated route globs (trailing `*` = prefix) that are noindex by design, e.g. `/404*` — a NOINDEX there is a note, not a failure; the site-wide switch stays `--expect noindex` |
 | `--expect <state>` | | `check` only. `--expect noindex` (aliases `--prelaunch`, `--allow-noindex`, `--stage pre-launch`) converts a noindex failure into a PASS annotated `noindex (declared pre-launch)` — for a site that's public for a payment-provider review but deliberately kept noindex until go-live. Must be passed explicitly per invocation, never a `.peeprc` default, so it can't mask a forgotten noindex after launch |
 | `--dns <server>` | | Pin DNS resolution to this server (e.g. `1.1.1.1`) instead of the OS resolver — see [DNS Resolution](#dns-resolution) |
 
@@ -327,7 +327,7 @@ peep check mysite.com --min-score 70
 peep check mysite.com --require-security-txt
 peep check mysite.com --require-email-auth              # SPF -all/~all + DMARC quarantine/reject
 peep check mysite.com --cluster clean --allow-noindex   # pre-launch: noindex is intentional
-peep check mysite.com --only tls,robots                  # gates whose scanner didn't run are noted, not failed
+peep check mysite.com --only tls,robots                  # gates whose scanner didn't run are noted (naming the gate), not failed
 peep check mysite.com --pages /de,/en --require-seo "Open Graph,Canonical URL" --min-seo 80
 ```
 
@@ -342,7 +342,7 @@ Exit 0 only if **all** of:
 - SEO score of the root page and every `--pages` route >= `--min-seo` (if given); the failure names the checks that dragged it down
 - Every check named in `--require-seo` (e.g. `"Open Graph"`) rates *good* on the root page and every `--pages` route — the "a page lost its `og:image` in this deploy" gate
 - Every `--pages` route answers 2xx and is not noindex (unless declared pre-launch) (`--pages all` gates every sitemap page)
-- No critical scan errors (DNS/HTTP/TLS)
+- No scanner failed outright (any scanner, not only DNS/HTTP/TLS; deliberate skips such as an explicit `http://` target's TLS/WHOIS are not failures)
 
 Exit 1 with a clear explanation of what failed.
 
@@ -450,6 +450,10 @@ Since 0.6.0: `check:<domain>/<rule>` (deploy-gate failures, crit; on
 `seo:<domain>/<check>@<route>` (one per `--pages` route issue), and
 warning-rated `sec:` rows are now `warn`.
 
+Since 0.6.1: the `robots` block gains `sitemapState` (`present` / `absent` /
+`unknown` / `unverified`); `robots.fetchFailed` lists probes that got no
+definitive answer. Neither is a finding — read them from the report itself.
+
 - `peep scan <domain> -j` (one domain) — the report itself; `findings[]` is
   a field on it, same as any other `ScanResult` field. Shape since 0.3.0.
 - `peep scan <domain1> <domain2> ... -j` (two or more) — `{ results, findings }`:
@@ -538,7 +542,7 @@ Create a `.peeprc` file (JSON). Searched in order:
 - **`scanning.whoisEnabled`** — set `false` to disable WHOIS globally (default: true)
 - **`scanning.hashContent`** — fetch and hash CSS/JS content instead of just URLs (default: true; toggle per-run with `--hash-content` / `--skip-content-hash`)
 
-**Local targets.** `http://host:port` targets are supported on every command (scheme and port are kept). An IP literal or explicit `http://` target skips TLS and WHOIS and does not judge SPF/DMARC. `fleet.domains` may hold full `http://` URLs — when every entry is `http://`, the fleet scans over plain HTTP:
+**Local targets.** `http://host:port` targets are supported on every command (scheme and port are kept). An IP literal or explicit `http://` target skips WHOIS and does not judge SPF/DMARC (both show as deliberate skips, not errors); TLS is skipped only for an explicit `http://` target — an `https` IP literal still gets a TLS scan. `fleet.domains` may hold full `http://` URLs — when every entry is `http://`, the fleet scans over plain HTTP:
 
 ```json
 { "fleet": { "domains": ["http://127.0.0.1:4321", "http://127.0.0.1:4322"] } }
@@ -551,6 +555,19 @@ Create a `.peeprc` file (JSON). Searched in order:
 | 0 | All clear |
 | 1 | Warnings — isolation score below `correlationWarning` threshold, or `check` failed |
 | 2 | Critical — shared tracking IDs, cross-cluster violations, adult content on clean sites |
+
+Per command — only `check` is a deploy gate:
+
+| Command | Exit code |
+|---|---|
+| `check` | 0 = every gate passed, 1 = a gate failed (a scanner that failed outright is a failure) |
+| `scan`, `scan -j` | 0 even when a scanner failed outright or findings exist; 2 only for adult content on a clean cluster |
+| `fleet`, `fleet -j` | 0 even when deploy gates fail or scanners fail (the failures are in the output and in `check`/`findings`); 1 only when no domains are given |
+| `correlate`, `report` | 1 / 2 by isolation score and critical findings, as above |
+| `classify` | 2 for adult content on a clean cluster (text and `-j`); 1 with no domains; else 0 |
+| `diff` | 0; 1 only on unreadable input |
+
+Gate each domain with `peep check`; read `fleet`'s `check` block and `findings[]` for the rollup.
 
 ## Development
 

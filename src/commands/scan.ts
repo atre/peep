@@ -26,8 +26,9 @@ import {
   describeHttpStatus,
   isErrorStatus,
   emailAuthChecks,
-  isExplicitHttpTarget,
   EXPLICIT_HTTP_TARGET_SKIP_REASON,
+  IP_LITERAL_SKIP_REASON,
+  hasNoRegistrableDomain,
   realErrors,
 } from '../utils.js';
 
@@ -41,6 +42,19 @@ export function wellKnownState(
 ): 'present' | 'absent' | 'unknown (fetch failed)' {
   if (present) return 'present';
   return robots.fetchFailed?.includes(path) ? 'unknown (fetch failed)' : 'absent';
+}
+
+/** Text state of the sitemap: `present`, `absent` (answered 404/410, or nothing
+ *  named and nothing at /sitemap.xml) or `unknown (fetch failed)`. Reads the
+ *  stored `sitemapState`; older JSON without it is derived from the URLs and
+ *  the failed-fetch list. */
+export function sitemapStateText(
+  robots: Pick<RobotsResult, 'sitemapUrls' | 'fetchFailed' | 'sitemapState'>,
+): 'present' | 'absent' | 'unknown (fetch failed)' | 'not verified (not all named sitemaps were checked)' {
+  const state = robots.sitemapState
+    ?? (robots.sitemapUrls.length > 0 ? 'present'
+      : robots.fetchFailed?.some((p) => p === '/robots.txt' || p === '/sitemap.xml') ? 'unknown' : 'absent');
+  return state === 'unknown' ? 'unknown (fetch failed)' : state === 'unverified' ? 'not verified (not all named sitemaps were checked)' : state;
 }
 
 /** Explains an empty DNS section for IP-literal targets (with or without port). */
@@ -196,7 +210,7 @@ export function whoisStatusLine(result: ScanResult, only?: string[]): string | n
   )
     return null;
   const reason = result.errors.find((e) => e.scanner === 'whois')?.error ?? 'no data found';
-  if (reason === EXPLICIT_HTTP_TARGET_SKIP_REASON) return `WHOIS: ${reason}`;
+  if (reason === EXPLICIT_HTTP_TARGET_SKIP_REASON || reason === IP_LITERAL_SKIP_REASON) return `WHOIS: ${reason}`;
   return `WHOIS: unavailable (${reason})`;
 }
 
@@ -237,7 +251,7 @@ export function briefLines(r: ScanResult): string[] {
   for (const h of gate ? [] : (r.security?.headers ?? [])) {
     if (isRed(h.rating)) details.push(`  - ${h.name}: ${h.detail}`);
   }
-  for (const ch of emailAuthChecks(r.dns, isExplicitHttpTarget(r)) ?? []) {
+  for (const ch of emailAuthChecks(r.dns, hasNoRegistrableDomain(r)) ?? []) {
     if (isRed(ch.rating)) details.push(`  - ${ch.name}: ${ch.detail}`);
   }
   for (const e of realErrors(r.errors)) {
@@ -311,7 +325,7 @@ function printScanResult(
     if (result.dns.cname.length) console.log(`    CNAME: ${result.dns.cname.join(', ')}`);
     if (result.dns.caa?.length) console.log(`    ${dnsCaaLine(result.dns.caa)}`);
     else if (!dnsSectionNote(result.domain)) console.log(`    ${c('yellow', '~')} ${dnsCaaLine([])}`);
-    const email = emailAuthChecks(result.dns, isExplicitHttpTarget(result));
+    const email = emailAuthChecks(result.dns, hasNoRegistrableDomain(result));
     if (email) {
       for (const e of email) {
         const icon =
@@ -530,8 +544,10 @@ function printScanResult(
     console.log(
       `    robots.txt: ${fileState('/robots.txt', !!result.robots.robotsTxt)}${result.robots.robotsTxtHash ? ` (hash: ${result.robots.robotsTxtHash})` : ''}${formatRobotsSummary(result.robots.robotsSummary)}`,
     );
-    if (result.robots.sitemapUrls.length)
-      console.log(`    Sitemap: ${result.robots.sitemapUrls.join(', ')}`);
+    const sitemapText = sitemapStateText(result.robots);
+    console.log(
+      `    Sitemap: ${c(sitemapText === 'present' ? 'green' : sitemapText === 'absent' ? 'dim' : 'yellow', sitemapText)}${result.robots.sitemapUrls.length ? ` — ${result.robots.sitemapUrls.join(', ')}` : ''}`,
+    );
     const adsFacts =
       result.robots.adsTxt && result.robots.adsTxtPubIds.length
         ? ` — ${result.robots.adsTxtPubIds.length} pub-id(s): ${result.robots.adsTxtPubIds.slice(0, 3).join(', ')}`

@@ -73,7 +73,7 @@ test('dnsCaaLine: records are listed; none says any CA may issue', () => {
 
 test('whoisTarget: subdomains query the registrable domain; an apex stays as is', () => {
   assert.equal(typeof whoisTarget, 'function', 'whoisTarget must be exported from src/scanners/whois.ts');
-  assert.equal(whoisTarget!('www.example.dev'), 'example.dev');
+  assert.equal(whoisTarget!('www.example.org'), 'example.org');
   assert.equal(whoisTarget!('a.b.example.co.uk'), 'example.co.uk');
   assert.equal(whoisTarget!('example.com'), 'example.com');
 });

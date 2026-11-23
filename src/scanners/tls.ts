@@ -2,6 +2,7 @@ import * as tls from 'node:tls';
 import type { TlsResult } from '../types.js';
 import { withResolverWarning } from '../resolver.js';
 import { splitHostPort } from '../utils.js';
+import { formatSeconds } from './http.js';
 
 /**
  * @param sniHost --host override: presented as the TLS SNI `servername` while
@@ -65,7 +66,7 @@ export async function scanTls(domain: string, timeout: number, sniHost?: string)
 
     socket.setTimeout(timeout, () => {
       socket.destroy();
-      reject(new Error('TLS connection timed out'));
+      reject(new Error(`TLS connection timed out after ${formatSeconds(timeout)}`));
     });
   });
 }

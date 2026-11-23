@@ -17,6 +17,7 @@ import {
   emailAuthChecks,
   dmarcFixSuggestion,
   isExplicitHttpTarget,
+  hasNoRegistrableDomain,
   routeMatchesGlob,
 } from '../utils.js';
 import { SEO_CHECK_NAMES } from '../scanners/seo.js';
@@ -156,8 +157,21 @@ export function evaluateCheck(
     .map((n) => n.trim().toLowerCase())
     .filter(Boolean);
   if ((minSeo !== null || required.length > 0) && !authGate) {
-    if (!ran('seo') && !ran('html')) {
+    const robotsGates = ['robots.txt', 'sitemap'];
+    const htmlSide = ran('seo') || ran('html');
+    const needsHtmlSide = minSeo !== null || required.some((n) => !robotsGates.includes(n));
+    if (!htmlSide && !ran('robots')) {
       notes.push('SEO gates not evaluated (html excluded by --only)');
+    } else if (!htmlSide) {
+      // Only the robots scanner ran: its two checks are the one thing that can
+      // be judged; every other SEO gate needs the page.
+      if (needsHtmlSide) notes.push('SEO gates other than robots.txt/Sitemap not evaluated (html excluded by --only)');
+      for (const name of ['robots.txt', 'Sitemap']) {
+        if (!required.includes(name.toLowerCase())) continue;
+        const ch = scanResult.seo?.checks.find((x) => x.name === name);
+        if (!ch) failures.push(`SEO check "${name}" not passing on / — not evaluated (fetch failed), required by --require-seo`);
+        else if (ch.rating !== 'good') failures.push(`SEO check "${name}" not passing on / — ${ch.detail}`);
+      }
     } else {
       const targets: Array<{
         label: string;
@@ -203,6 +217,11 @@ export function evaluateCheck(
           }
         }
       }
+      if (!ran('robots')) {
+        for (const name of ['robots.txt', 'Sitemap']) {
+          if (required.includes(name.toLowerCase())) notes.push(`SEO check "${name}" not evaluated (robots excluded by --only)`);
+        }
+      }
       for (const p of scanResult.pageAudits ?? []) if (p.ok && p.hreflang.length === 0 && hreflangExpectedNone(p.route)) notes.push(`${p.route}: Hreflang exempt (--expect-hreflang)`);
     }
   }
@@ -229,10 +248,10 @@ export function evaluateCheck(
   if (opts.requireEmailAuth) {
     if (!ran('dns')) {
       notes.push('email auth not checked (dns excluded by --only)');
-    } else if (isExplicitHttpTarget(scanResult)) {
-      notes.push('email auth not evaluated (explicit http:// target — SPF/DMARC need a real domain)');
+    } else if (hasNoRegistrableDomain(scanResult)) {
+      notes.push(`email auth not evaluated (${isExplicitHttpTarget(scanResult) ? 'explicit http:// target' : 'IP literal target'} — SPF/DMARC need a real domain)`);
     } else {
-      const checks = emailAuthChecks(scanResult.dns, isExplicitHttpTarget(scanResult));
+      const checks = emailAuthChecks(scanResult.dns, hasNoRegistrableDomain(scanResult));
       if (!checks) {
         notes.push('email auth not evaluated (dns scanner produced no result)');
       } else {
@@ -388,6 +407,10 @@ export async function cmdCheck(
     skipWhois,
     skipAssets: true,
     only,
+    // The root page's status is a gate of its own: keep the http result when
+    // --only did not select it (no extra request, no score change), or a 503 root
+    // would pass under `--only html`.
+    retainHttp: true,
     pageRoutes,
     allPages,
     pagesLimit,
@@ -461,10 +484,10 @@ export async function cmdCheck(
     scanResult.seo?.score != null
       ? (() => {
           const headline = seoHeadline(scanResult.seo);
-          const color = headline.includes('(partial)')
-            ? 'yellow'
-            : scoreColor(scanResult.seo!.score!, minSeoScore ?? 50);
-          return `  |  ${c(color, headline)}`;
+          const partial = headline.includes('(partial)');
+          const color = partial ? 'yellow' : scoreColor(scanResult.seo!.score!, minSeoScore ?? 50);
+          // A partial headline ("10/12 evaluated") hides the number --min-seo judges.
+          return `  |  ${c(color, partial ? `${headline}, score ${scanResult.seo!.score}` : headline)}`;
         })()
       : '';
   console.log(

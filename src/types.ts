@@ -178,6 +178,10 @@ export interface RobotsResult {
    *  For these a `null` above means "unknown", not "absent". Omitted when every
    *  probe got a definitive answer (present since 0.6 — absent in older JSON). */
   fetchFailed?: string[];
+  /** Sitemap probe outcome: `present` (a named sitemap, or /sitemap.xml, answered
+   *  2xx), `absent` (answered 404/410 or an HTML page) or `unknown` (the fetch
+   *  failed). Present since 0.6.1 — derive from `sitemapUrls`/`fetchFailed` in older JSON. */
+  sitemapState?: 'present' | 'absent' | 'unknown' | 'unverified';
 }
 
 export interface HumansTxtSummary {

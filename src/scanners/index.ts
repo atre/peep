@@ -12,7 +12,7 @@ import { scanSecurity, annotateHostDefaults } from './security.js';
 import { scanSeo } from './seo.js';
 import { scanTech } from './tech.js';
 import type { ScanResult, ScanningConfig, RobotsResult, PageAudit, HreflangAlternate, AnalyticsResult } from '../types.js';
-import { collectExposedIdentifiers, EXPLICIT_HTTP_TARGET_SKIP_REASON, isLocalTarget, rebaseToTarget, origin, DEFAULT_PAGES_LIMIT, routeMatchesGlob } from '../utils.js';
+import { collectExposedIdentifiers, EXPLICIT_HTTP_TARGET_SKIP_REASON, IP_LITERAL_SKIP_REASON, isIpLiteralDomain, isLocalTarget, rebaseToTarget, origin, DEFAULT_PAGES_LIMIT, routeMatchesGlob } from '../utils.js';
 import { mapConcurrent } from '../concurrency.js';
 import { toFindings } from '../findings.js';
 
@@ -31,6 +31,10 @@ export interface ScanOptions {
   /** Cap for allPages routes; default DEFAULT_PAGES_LIMIT. */
   pagesLimit?: number;
   expectHreflang?: Array<{ glob: string; value: 'none' }>;
+  /** Keep `result.http` even when `--only` did not select http (the deploy gate
+   *  needs the root status). Scoring still sees the http result only when http
+   *  was selected, so no SEO score changes. */
+  retainHttp?: boolean;
 }
 
 export const KNOWN_SCANNERS = ['dns', 'http', 'tls', 'whois', 'html', 'analytics', 'assets', 'robots', 'content', 'security', 'tech'] as const;
@@ -138,7 +142,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
     phase1.push(
       scanHttp(domain, opts.config)
         .then(({ result: httpResult, body }) => {
-          if (should('http')) result.http = httpResult;
+          if (should('http') || opts.retainHttp) result.http = httpResult;
           httpHeaders = httpResult.headers;
           xRobotsTag = httpResult.xRobotsTag;
           htmlBody = body;
@@ -176,6 +180,8 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
     // domain — WHOIS would otherwise fail raw with "Invalid domain for WHOIS".
     if (explicitHttpTarget) {
       result.errors.push({ scanner: 'whois', error: EXPLICIT_HTTP_TARGET_SKIP_REASON });
+    } else if (isIpLiteralDomain(domain)) {
+      result.errors.push({ scanner: 'whois', error: IP_LITERAL_SKIP_REASON });
     } else {
       phase1.push(
         scanWhois(domain)
@@ -186,7 +192,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   }
 
   // Fetch-failed (not absent) robots.txt / sitemap: SEO omits those checks.
-  const robotsUnknown = { robotsTxtUnknown: false, sitemapUnknown: false };
+  const robotsUnknown: { robotsTxtUnknown: boolean; sitemapUnknown: boolean; sitemapState?: 'found' | 'absent' | 'unknown' | 'unverified' } = { robotsTxtUnknown: false, sitemapUnknown: false };
   // Same for security.txt: a failed fetch is not "no security.txt".
   const securityTxtProbe = { unknown: false };
   if (should('robots')) {
@@ -196,6 +202,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
           result.robots = r.result;
           robotsUnknown.robotsTxtUnknown = r.robotsTxt === 'unknown';
           robotsUnknown.sitemapUnknown = r.sitemap === 'unknown';
+          robotsUnknown.sitemapState = r.sitemap;
           securityTxtProbe.unknown = r.securityTxt === 'unknown';
         })
         .catch((e) => { result.errors.push({ scanner: 'robots', error: (e as Error).message }); }),
@@ -262,8 +269,10 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
         html: result.html,
         robots: result.robots,
         hasHreflang,
-        statusCode: result.http?.statusCode,
-        finalScheme: result.http?.finalUrl?.startsWith('http://') ? 'http' : (result.http?.finalUrl ? 'https' : undefined),
+        // Only a user-selected http scan feeds the HTTPS check: a status kept for
+        // the gate (retainHttp) must not change the score --min-seo judges.
+        statusCode: should('http') ? result.http?.statusCode : undefined,
+        finalScheme: !should('http') ? undefined : result.http?.finalUrl?.startsWith('http://') ? 'http' : (result.http?.finalUrl ? 'https' : undefined),
         // Tell the scorer which sources actually produced a result — NOT just
         // whether they were selected via --only. A selected scanner whose
         // upstream fetch failed (result.html/robots still null) must read as
@@ -391,7 +400,7 @@ async function auditPages(
   wantAnalytics = true,
   siteHreflang: string[] = [],
   expectHreflang: Array<{ glob: string; value: 'none' }> = [],
-  robotsUnknown: { robotsTxtUnknown: boolean; sitemapUnknown: boolean } = { robotsTxtUnknown: false, sitemapUnknown: false },
+  robotsUnknown: { robotsTxtUnknown: boolean; sitemapUnknown: boolean; sitemapState?: 'found' | 'absent' | 'unknown' | 'unverified' } = { robotsTxtUnknown: false, sitemapUnknown: false },
 ): Promise<{ audits: PageAudit[]; analytics: AnalyticsResult[] }> {
   const analytics: AnalyticsResult[] = [];
   const audits = await mapConcurrent(routes, PAGE_AUDIT_CONCURRENCY, async (route) => {

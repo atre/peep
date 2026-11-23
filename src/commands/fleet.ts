@@ -3,7 +3,7 @@ import { mapConcurrent } from '../concurrency.js';
 import { evaluateCheck, buildCheckGateOptions } from './check.js';
 import { rollupFindings, checkFindings } from '../findings.js';
 import type { PeepConfig, ScanResult, OutputFormat, Finding } from '../types.js';
-import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, classifyCheckFailure, realErrors, isExplicitHttpTarget, type EmailAuthCheck } from '../utils.js';
+import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, classifyCheckFailure, isFetchFailedFailure, realErrors, hasNoRegistrableDomain, type EmailAuthCheck } from '../utils.js';
 
 /**
  * Fleet-wide gate result: `evaluateCheck()` run per domain (same gate as
@@ -25,6 +25,9 @@ export interface FailureRollupEntry {
   count: number;
   totalDomains: number;
   domains: string[];
+  /** Subset of `domains` whose failure was a failed fetch (file unknown), not a
+   *  confirmed miss. Omitted when none (since 0.6.1). */
+  fetchFailed?: string[];
 }
 
 /**
@@ -46,7 +49,7 @@ export function attachCheckFindings(results: ScanResult[], checkResults: FleetCh
 
 export function rollupCheckFailures(results: FleetCheckResult[]): FailureRollupEntry[] {
   const totalDomains = results.length;
-  const byKey = new Map<string, { route: string | null; name: string; domains: string[] }>();
+  const byKey = new Map<string, { route: string | null; name: string; domains: string[]; fetchFailed: string[] }>();
 
   for (const r of results) {
     const seenInDomain = new Set<string>();
@@ -57,24 +60,39 @@ export function rollupCheckFailures(results: FleetCheckResult[]): FailureRollupE
       seenInDomain.add(key);
       let entry = byKey.get(key);
       if (!entry) {
-        entry = { route, name, domains: [] };
+        entry = { route, name, domains: [], fetchFailed: [] };
         byKey.set(key, entry);
       }
       entry.domains.push(r.domain);
+      if (isFetchFailedFailure(failure)) entry.fetchFailed.push(r.domain);
     }
   }
 
   return [...byKey.values()]
-    .map((e) => ({ route: e.route, name: e.name, count: e.domains.length, totalDomains, domains: e.domains }))
+    .map((e) => ({
+      route: e.route, name: e.name, count: e.domains.length, totalDomains, domains: e.domains,
+      ...(e.fetchFailed.length > 0 ? { fetchFailed: e.fetchFailed } : {}),
+    }))
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 }
 
 /** Render one rollup entry as the "same check fails on N/10 domains" line (or
  *  its route-scoped form, `/contact/: Title on 4/10 domains`). */
 export function formatRollupLine(e: FailureRollupEntry): string {
+  const name = rollupDisplayName(e);
   return e.route
-    ? `${e.route}: ${e.name} on ${e.count}/${e.totalDomains} domains`
-    : `same check fails on ${e.count}/${e.totalDomains} domains: ${e.name}`;
+    ? `${e.route}: ${name} on ${e.count}/${e.totalDomains} domains`
+    : `same check fails on ${e.count}/${e.totalDomains} domains: ${name}`;
+}
+
+/** The entry's name as shown: the stable name (`security.txt missing`) unless some
+ *  of its domains only failed to fetch the file — then it says so instead of "missing". */
+export function rollupDisplayName(e: FailureRollupEntry): string {
+  const failed = e.fetchFailed?.length ?? 0;
+  if (failed === 0) return e.name;
+  const base = e.name.replace(/ missing$/, '');
+  if (failed === e.count) return `${base} not evaluated (fetch failed)`;
+  return `${e.name} (fetch failed on ${failed} of ${e.count}, unknown)`;
 }
 
 /**
@@ -183,7 +201,7 @@ export async function cmdFleet(
     if (!quiet) {
       console.error(`\nFleet scan complete: ${domains.length} domains in ${formatDuration(totalTime)}`);
     }
-    const errCount = results.reduce((sum, r) => sum + r.errors.length, 0);
+    const errCount = results.reduce((sum, r) => sum + realErrors(r.errors).length, 0);
     if (errCount > 0) console.error(`  ${c('yellow', `${errCount} total errors across fleet`)}`);
 
     const adultOnClean = results.filter((r) => {
@@ -208,7 +226,7 @@ export async function cmdFleet(
     // Email posture: a fleet-level list of spoofable domains (no SPF/DMARC or
     // DMARC p=none) — the same fact per-domain in `scan`, rolled up here.
     const spoofable = results
-      .map((r) => ({ domain: r.domain, checks: emailAuthChecks(r.dns, isExplicitHttpTarget(r)) }))
+      .map((r) => ({ domain: r.domain, checks: emailAuthChecks(r.dns, hasNoRegistrableDomain(r)) }))
       .filter((x): x is { domain: string; checks: EmailAuthCheck[] } => !!x.checks && x.checks.some((ch) => ch.rating !== 'good' && ch.rating !== 'info'));
     if (spoofable.length > 0) {
       const label = quiet ? '' : '  ';
@@ -244,7 +262,7 @@ export async function cmdFleet(
     if (unique.length > 0) {
       console.error(`${label}${c('yellow', `${unique.length} domain-specific deploy-gate failure(s):`)}`);
       for (const e of unique) {
-        console.error(`    ${e.domains[0].padEnd(30)} ${e.route ? `${e.route}: ${e.name}` : e.name}`);
+        console.error(`    ${e.domains[0].padEnd(30)} ${e.route ? `${e.route}: ${rollupDisplayName(e)}` : rollupDisplayName(e)}`);
       }
     }
     if (verbose && checkResults.some((cr) => cr.failures.length > 0)) {

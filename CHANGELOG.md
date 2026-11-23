@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.6.1 — 2026-11-23
+
+Fixes from a pre-release re-check of 0.6.0 on loopback fixtures. JSON changes are additive: `robots.sitemapState`, `check.rollup[].fetchFailed`, and `check -j --only …` now carries `http` where it was null. No finding id was renamed; `scan` and `fleet` exit codes are unchanged; `check` now exits 1 in the cases its bullets below list. An IP-literal target no longer gets `email:` and `scan:<d>/whois` findings, and `seo:<d>/sitemap` can now appear for a named sitemap that does not exist.
+
+### OPSEC
+
+- RDAP lookups send the generic `User-Agent: rdap-client/1.0` — no tool, repository or account name. The same header reaches the registry's RDAP server when the lookup follows the bootstrap's redirect.
+
+### Deploy gates
+
+- `check --only html` (or any `--only` that fetches the page) now fails on a root page that answers an error status, and on an auth-gated page (the fetched page is the login challenge); scores are unchanged.
+- A required gate whose scanner `--only` excluded gets a `note:` naming the gate (`--only html --require-seo robots.txt` was silent); `--only robots --require-seo robots.txt` is judged from the robots result instead of noting "SEO gates not evaluated".
+- A sitemap named in robots.txt on the scanned host (same host ignoring `www.` and the port, http or https) is fetched from the target, path and query string: 2xx is present, 404/410 is absent (rated missing, not good), a failed fetch is unknown — not evaluated, listed in `robots.fetchFailed`, and `--require-seo Sitemap` fails with "not evaluated (fetch failed)". An entry on another host or scheme is never contacted and never listed in `fetchFailed`: if nothing verifiable answers or fails, the state is `unverified`, rated good as in 0.6.0 and shown as `Sitemap: not verified (not all named sitemaps were checked)`; the same applies when more than five same-host sitemaps are named and the five fetched all say 404/410 or HTML (the rest were never checked). Present if any verifiable one answers, else unknown if any failed, else unverified if any entry was not verifiable, else absent. A named sitemap that answers with an HTML page counts as absent. Up to five distinct same-host sitemaps are fetched (0.6.0: one); `robots.sitemapHash` comes from the first one that answers (0.6.0: the first named one).
+- An IP-literal target (without `http://`) skips WHOIS and does not judge SPF/DMARC, shown as deliberate skips (IPv4 and `[::1]`-style IPv6; `WHOIS: skipped (IP literal target)`, `email auth not evaluated (IP literal target …)`). TLS is still attempted on an `https` IP literal.
+- `check` text shows the SEO score next to a partial headline: `SEO 10/12 evaluated (partial), score 85`.
+
+### Fleet
+
+- The rollup says "not evaluated (fetch failed)" or "(fetch failed on N of M, unknown)" instead of "missing" when a domain's security.txt, robots.txt or Sitemap fetch failed; ids are unchanged, and the `check:fleet/…` finding title notes it too.
+- The fleet error summary no longer counts deliberate skips (TLS/WHOIS on `http://` targets).
+- README exit-code table: `scan` and `fleet` (text or `-j`) exit 0 when gates or scanners fail; `check` is the gate. `--help` says the same.
+
+### Output that claimed more than it did
+
+- `peep diff` reports a changed root page title, not only `--pages` routes.
+- The text report prints a `Sitemap: present | absent | unknown (fetch failed) | not verified (not all named sitemaps were checked)` line.
+- Favicon hashing needs a non-empty image body (image content-type or magic bytes): an empty 200 or an HTML catch-all no longer hashes, so it cannot score as a shared favicon.
+- The TLS timeout error names its duration (`TLS connection timed out after 25s`).
+
+### Docs
+
+- README: the four SEO flags are `check`/`fleet` (not "`check` only"); "No critical scan errors" reworded to any failed scanner; the IP-literal sentence says what is skipped; `--only` gate notes. `.peeprc.example` lists `hashContent`; the lockfile license reads MIT like `package.json`.
+
+### Tests
+
+- Command-level tests (`cmdCheck`, `cmdFleet`, `cmdScan`) for the text report state lines, gate findings attached by `check -j` / `fleet -j`, and the new gate behaviour; tests for the http-fallback cap, the sitemap wait cap and the "TLS handshake OK, no HTTP response" note, on loopback servers with sub-second timeouts. Each new test was run red with its fix reverted.
+
 ## 0.6.0 — 2026-11-22
 
 Local targets, fail-closed gates and a complete `findings[]`. JSON consumers: `check:<domain>/<rule>` and `seo:<domain>/<check>@<route>` findings are new, warning-rated `sec:` rows and a missing robots.txt/sitemap are `warn`, and the default `scanning.timeout` is 25 s.

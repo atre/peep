@@ -22,6 +22,20 @@ async function guardedFetch(
   });
 }
 
+/** True for a non-empty body that is an image: an `image/*` content-type or
+ *  the magic bytes of PNG, JPEG, GIF, ICO/CUR, WebP, BMP or AVIF, or an `<svg` document. */
+export function isImageBody(buf: Buffer, contentType: string | null): boolean {
+  if (buf.length === 0) return false;
+  if (/^\s*image\//i.test(contentType ?? '')) return true;
+  const hex = buf.subarray(0, 12).toString('hex');
+  if (hex.startsWith('89504e47') || hex.startsWith('ffd8ff') || hex.startsWith('47494638')) return true; // PNG, JPEG, GIF
+  if (hex.startsWith('00000100') || hex.startsWith('00000200')) return true; // ICO, CUR
+  if (hex.startsWith('52494646') && hex.slice(16, 24) === '57454250') return true; // RIFF....WEBP
+  if (hex.startsWith('424d')) return true; // BMP
+  if (hex.slice(8, 16) === '66747970') return /^(avif|avis)/.test(buf.subarray(8, 12).toString('latin1')); // ftyp avif
+  return /^\s*(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(buf.subarray(0, 512).toString('utf8'));
+}
+
 export async function scanAssets(domain: string, html: string, config: ScanningConfig): Promise<AssetResult> {
   const result: AssetResult = {
     faviconHash: null,
@@ -44,7 +58,9 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
     if (resp?.ok) {
       const buf = await readCappedBuffer(resp, MAX_ASSET_BYTES);
       result.faviconUrl = faviconUrl;
-      result.faviconHash = shortHash(buf.toString('base64'));
+      // Hash only a real image: an empty 200 or an HTML catch-all would hash
+      // identically on unrelated sites and score as a shared favicon.
+      if (isImageBody(buf, resp.headers.get('content-type'))) result.faviconHash = shortHash(buf.toString('base64'));
     } else if (declaredFavicon) {
       result.faviconUrl = faviconUrl; // declared but broken — worth showing
     }

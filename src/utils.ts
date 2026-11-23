@@ -244,6 +244,23 @@ export function isExplicitHttpTarget(result: Pick<ScanResult, 'url'>): boolean {
   return result.url.startsWith('http://');
 }
 
+/** Deliberate-skip reason for WHOIS on an IP-literal target (no registrable domain). */
+export const IP_LITERAL_SKIP_REASON = 'skipped (IP literal target)';
+
+/** True when the scan target is a bare IPv4/IPv6 address (with or without a port). */
+export function isIpLiteralDomain(domain: string): boolean {
+  try { return isIP(new URL(`http://${domain}`).hostname.replace(/^\[|\]$/g, '')) !== 0; } catch { return false; }
+}
+
+/**
+ * True when the target has no registrable domain, so WHOIS and SPF/DMARC do not
+ * apply: an explicit `http://` target or an IP literal. TLS is deliberately NOT
+ * covered here — an `https` IP literal is still a TLS target.
+ */
+export function hasNoRegistrableDomain(result: Pick<ScanResult, 'url' | 'domain'>): boolean {
+  return isExplicitHttpTarget(result) || isIpLiteralDomain(result.domain);
+}
+
 // ── Email authentication (SPF / DMARC) ──
 
 export interface EmailAuthCheck {
@@ -433,6 +450,15 @@ export function collectExposedIdentifiers(r: ScanResult): ExposedIdentifier[] {
  * shape evaluateCheck doesn't recognize still rolls up fine: it falls back to
  * using the full text as the key, just without route-stripping.
  */
+/** True for a gate failure that is a failed fetch (file unknown), not a confirmed miss:
+ *  the `security.txt not found — its fetch failed …` and `SEO check "robots.txt"|"Sitemap" …
+ *  not evaluated (fetch failed)` wordings of evaluateCheck. Same ids as the real misses —
+ *  this only lets a rollup title say "unknown" instead of "missing". */
+export function isFetchFailedFailure(failure: string): boolean {
+  return /^security\.txt not found — its fetch failed/.test(failure)
+    || /^SEO check "[^"]+" not passing on \S+ — not evaluated \(fetch failed\)/.test(failure);
+}
+
 export function classifyCheckFailure(failure: string): { route: string | null; name: string } {
   let m = failure.match(/^SEO check "([^"]+)" not passing on (\S+) —/);
   if (m) return { route: m[2], name: m[1] };

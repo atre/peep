@@ -107,6 +107,15 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
     diffScore(stats, changes, domain, 'SEO score', sa.seo?.score, sb.seo?.score);
     diffFailingChecks(stats, changes, domain, '', sa.seo?.checks, sb.seo?.checks);
 
+    // Root page title — only when both snapshots scanned the page (a missing
+    // html section means "not scanned", not "title removed").
+    if (sa.html && sb.html) {
+      stats.fields++;
+      const ta = sa.html.title ?? null;
+      const tb = sb.html.title ?? null;
+      if (ta !== tb) changes.push({ type: 'page_change', domain, detail: `${domain}: title ${ta == null ? '(none)' : `"${ta}"`} → ${tb == null ? '(none)' : `"${tb}"`}` });
+    }
+
     // Per-page audits (--pages routes): a page that lost its og:image or
     // flipped to noindex between deploys shows up here.
     const pagesA = new Map((sa.pageAudits ?? []).map((p) => [p.route, p]));

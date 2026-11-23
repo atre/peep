@@ -262,8 +262,12 @@ ${FLAGS_HELP}
 
 EXIT CODES
   0  All clear
-  1  Warnings — isolation score below correlationWarning threshold
+  1  Warnings — isolation score below correlationWarning threshold, or check failed
   2  Critical — shared tracking IDs, cross-cluster violations
+
+  Only check is a deploy gate. scan and fleet (text or -j) exit 0 even when
+  deploy gates or scanners fail (scan exits 2 only for adult content on a clean
+  cluster; fleet exits 1 only with no domains) — gate with: peep check <domain>
 
 CONFIG (.peeprc)
   Searched in order: --config path, ./.peeprc, ./.peeprc.json, ~/.peeprc

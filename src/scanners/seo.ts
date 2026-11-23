@@ -21,6 +21,9 @@ interface SeoInput {
    *  check is not evaluated (omitted), never reported as missing. */
   robotsTxtUnknown?: boolean;
   sitemapUnknown?: boolean;
+  /** The sitemap probe outcome when known (robots scanner ran): `absent` also
+   *  covers a sitemap robots.txt names that answers 404/410 — never rated good. */
+  sitemapState?: 'found' | 'absent' | 'unknown' | 'unverified';
   /** Scheme of the final observed response ('http' when the site was actually
    *  served over plain HTTP — via explicit http:// target or https→http fallback). */
   finalScheme?: 'https' | 'http';
@@ -234,13 +237,19 @@ export function scanSeo(input: SeoInput): SeoResult {
 
     // ── Sitemap ──
     const sitemapWeight = 10;
-    if (robots?.sitemapUrls?.length) {
+    const sitemapState = input.sitemapState ?? (robots?.sitemapUrls?.length ? 'found' : input.sitemapUnknown ? 'unknown' : 'absent');
+    if ((sitemapState === 'found' || sitemapState === 'unverified') && robots?.sitemapUrls?.length) {
       maxPoints += sitemapWeight;
       points += sitemapWeight;
-      checks.push({ name: 'Sitemap', present: true, value: `${robots.sitemapUrls.length} URL(s)`, rating: 'good', detail: `Sitemap: ${robots.sitemapUrls[0]}` });
-    } else if (!input.sitemapUnknown) {
+      checks.push({ name: 'Sitemap', present: true, value: `${robots.sitemapUrls.length} URL(s)`, rating: 'good', detail: sitemapState === 'unverified' ? `${robots.sitemapUrls[0]} (not verified: some named sitemaps are on another host or beyond the first five, not fetched)` : robots.sitemapUrls[0] });
+    } else if (sitemapState === 'absent') {
       maxPoints += sitemapWeight;
-      checks.push({ name: 'Sitemap', present: false, value: null, rating: 'missing', detail: 'No sitemap referenced in robots.txt — slower crawl discovery' });
+      checks.push({
+        name: 'Sitemap', present: false, value: null, rating: 'missing',
+        detail: robots?.sitemapUrls?.length
+          ? `Sitemap named in robots.txt (${robots.sitemapUrls[0]}) is not there — no sitemap is served at that address`
+          : 'No sitemap referenced in robots.txt — slower crawl discovery',
+      });
     }
   }
 

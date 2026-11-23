@@ -23,7 +23,9 @@ const RDAP_BOOTSTRAP = 'https://rdap.org/domain/';
 // rdap.org answers 403 to a request without a recognisable User-Agent (Node's
 // fetch sends a bare "node"), which silently killed the whole RDAP fallback —
 // every RDAP-only TLD and every domain whose WHOIS answer carries no registrar.
-const RDAP_USER_AGENT = 'peep-rdap/1 (+https://github.com/atre/peep)';
+// Generic on purpose: the header is forwarded to the registry's own RDAP server
+// after the bootstrap redirect, so it must not name this tool, a repo or an owner.
+export const RDAP_USER_AGENT = 'rdap-client/1.0';
 
 // TLDs known to have no WHOIS server (RDAP-only)
 const RDAP_ONLY_TLDS = new Set([

@@ -1,5 +1,5 @@
 import type { ScanResult, Finding } from './types.js';
-import { emailAuthChecks, isExplicitHttpTarget, classifyCheckFailure } from './utils.js';
+import { emailAuthChecks, isExplicitHttpTarget, hasNoRegistrableDomain, classifyCheckFailure } from './utils.js';
 
 function slug(name: string): string {
   return name
@@ -175,7 +175,7 @@ export function toFindings(result: ScanResult): Finding[] {
     }
   }
 
-  for (const ch of emailAuthChecks(result.dns, isExplicitHttpTarget(result)) ?? []) {
+  for (const ch of emailAuthChecks(result.dns, hasNoRegistrableDomain(result)) ?? []) {
     const severity = severityFor(ch.rating);
     if (!severity) continue;
     findings.push({
@@ -228,11 +228,17 @@ export function rollupFindings(results: ScanResult[]): Finding[] {
     if (domains.length < 2) continue;
     rolledKeys.add(key);
     const severity = g.members.some((m) => m.finding.severity === 'crit') ? 'crit' : 'warn';
+    // A member whose title says the fetch failed is unknown, not a confirmed miss —
+    // the id keeps its slug, the title must not claim more than was established.
+    const failedFetches = new Set(g.members.filter((m) => /fetch failed/.test(m.finding.title)).map((m) => m.domain)).size;
+    const fetchNote = failedFetches === 0 ? ''
+      : failedFetches >= domains.length ? ' (fetch failed, not confirmed)'
+      : ` (fetch failed on ${failedFetches}, not confirmed)`;
     rollups.push({
       id: `${g.prefix}:fleet/${g.slug}`,
       scope: 'site',
       severity,
-      title: `${g.slug} on ${domains.length}/${totalDomains} domains`,
+      title: `${g.slug} on ${domains.length}/${totalDomains} domains${fetchNote}`,
       detail: domains.join(', '),
       count: domains.length,
       domains,

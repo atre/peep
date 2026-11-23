@@ -1,7 +1,7 @@
 import { origin, shortHash } from '../utils.js';
 import type { RobotsResult, ScanningConfig, RobotsTxtSummary, SecurityTxtSummary, HumansTxtSummary } from '../types.js';
 import { readCapped } from '../fetch-guard.js';
-import { asHttpTimeout, HTTP_FALLBACK_TIMEOUT_CAP_MS } from './http.js';
+import { asHttpTimeout, httpFallbackCap } from './http.js';
 
 const AFFILIATE_REDIRECT_PATHS = ['/go/', '/out/', '/redirect/', '/aff/', '/refer/'];
 
@@ -11,10 +11,14 @@ const AFFILIATE_REDIRECT_PATHS = ['/go/', '/out/', '/redirect/', '/aff/', '/refe
  *  reported as missing — an unreachable site proves nothing about its files. */
 export type ProbeState = 'found' | 'absent' | 'unknown';
 
+/** Most distinct same-host sitemaps named in robots.txt that are fetched. */
+export const MAX_NAMED_SITEMAPS = 5;
+
 export interface RobotsScan {
   result: RobotsResult;
   robotsTxt: ProbeState;
-  sitemap: ProbeState;
+  /** `unverified`: robots.txt names a sitemap only on another host/scheme — never contacted. */
+  sitemap: ProbeState | 'unverified';
   /** /.well-known/security.txt — `unknown` means the security scanner must not judge it. */
   securityTxt: ProbeState;
 }
@@ -44,24 +48,32 @@ export async function scanRobotsDetailed(domain: string, config: ScanningConfig)
   const failed = new Set<string>();
   // Subset of `failed` that hung until the timeout (vs refused / 5xx …).
   const timedOut = new Set<string>();
-  const fetchFile = async (path: string, timeoutMs = config.timeout): Promise<string | null> => {
+  // One probe: the body when the file is there, and what the answer established.
+  // 2xx with an HTML page is `absent` (a catch-all, not the file); only a
+  // 404/410 is otherwise definitive, every other non-2xx or error is `unknown`.
+  const probeFile = async (path: string, timeoutMs = config.timeout): Promise<{ text: string | null; state: ProbeState }> => {
     try {
       const resp = await fetch(`${origin(domain, config.scheme)}${path}`, {
         signal: AbortSignal.timeout(timeoutMs),
         headers: { 'User-Agent': config.userAgent },
       });
       // Only 404/410 say "no such file"; 401/403/429/5xx … say nothing about it.
-      if (!resp.ok) { if (resp.status !== 404 && resp.status !== 410) failed.add(path); return null; }
+      if (!resp.ok) {
+        if (resp.status === 404 || resp.status === 410) return { text: null, state: 'absent' };
+        failed.add(path);
+        return { text: null, state: 'unknown' };
+      }
       const text = await readCapped(resp);
       // Guard against HTML error pages
-      if (text.trimStart().startsWith('<!') || text.trimStart().startsWith('<html')) return null;
-      return text;
+      if (text.trimStart().startsWith('<!') || text.trimStart().startsWith('<html')) return { text: null, state: 'absent' };
+      return { text, state: 'found' };
     } catch (e) {
       failed.add(path);
       if (asHttpTimeout(e, path, timeoutMs)) timedOut.add(path);
-      return null;
+      return { text: null, state: 'unknown' };
     }
   };
+  const fetchFile = async (path: string, timeoutMs = config.timeout): Promise<string | null> => (await probeFile(path, timeoutMs)).text;
 
   const [robots, ads, security, humans] = await Promise.all([
     fetchFile('/robots.txt'),
@@ -93,43 +105,58 @@ export async function scanRobotsDetailed(domain: string, config: ScanningConfig)
     }
   }
 
-  // Fetch and hash the first sitemap for structural comparison
-  let sitemap: ProbeState;
+  // Sitemap: every sitemap robots.txt names on the scanned host (http/https, same
+  // host ignoring a leading www. and the port) is fetched, path AND query, from the
+  // target — at most 5 distinct ones; the first that answers is hashed. An entry on
+  // another host, another scheme or unparsable is never contacted: it is "named, not
+  // verified". State: present if any verifiable one answers with a sitemap; else
+  // unknown if any fetch failed; else unverified if any entry was not verifiable
+  // (rated as a named sitemap was in 0.6.0); else absent (404/410 or an HTML page).
+  const bareHost = (h: string) => h.replace(/^\[|\]$/g, '').toLowerCase().replace(/^www\./, '');
+  let targetHost = '';
+  try { targetHost = bareHost(new URL(`http://${domain}`).hostname); } catch { /* unparsable target: nothing is verifiable */ }
+  const normalizeSitemap = (content: string): string => normalizeWhitespace(
+    content
+      // Normalize: strip domain-specific URLs but keep XML structure/tags
+      .replace(/<loc>[^<]*<\/loc>/g, '<loc>URL</loc>')
+      .replace(/<lastmod>[^<]*<\/lastmod>/g, '<lastmod>DATE</lastmod>'),
+  );
+  let sitemap: ProbeState | 'unverified';
   if (result.sitemapUrls.length > 0) {
-    sitemap = 'found';
-    try {
-      const sitemapContent = await fetchFile(new URL(result.sitemapUrls[0]).pathname);
-      if (sitemapContent) {
-        // Normalize: strip domain-specific URLs but keep XML structure/tags
-        const normalized = sitemapContent
-          .replace(/<loc>[^<]*<\/loc>/g, '<loc>URL</loc>')
-          .replace(/<lastmod>[^<]*<\/lastmod>/g, '<lastmod>DATE</lastmod>');
-        result.sitemapHash = shortHash(normalizeWhitespace(normalized));
-      }
-    } catch {
-      // Sitemap fetch/parse failed — non-fatal
+    const targets: string[] = [];
+    let unverifiable = 0;
+    for (const u of result.sitemapUrls) {
+      try {
+        const url = new URL(u);
+        if ((url.protocol === 'http:' || url.protocol === 'https:') && targetHost !== '' && bareHost(url.hostname) === targetHost) {
+          const t = `${url.pathname}${url.search}`;
+          if (!targets.includes(t)) targets.push(t);
+        } else unverifiable++;
+      } catch { unverifiable++; }
     }
+    // Sitemaps beyond the cap are never checked: that is "not verified" too, never "absent".
+    if (targets.length > MAX_NAMED_SITEMAPS) unverifiable += targets.length - MAX_NAMED_SITEMAPS;
+    const probes = await Promise.all(targets.slice(0, MAX_NAMED_SITEMAPS).map((t) => probeFile(t)));
+    const firstFound = probes.find((p) => p.state === 'found');
+    if (firstFound?.text) result.sitemapHash = shortHash(normalizeSitemap(firstFound.text));
+    sitemap = firstFound ? 'found'
+      : probes.some((p) => p.state === 'unknown') ? 'unknown'
+      : unverifiable > 0 ? 'unverified' : 'absent';
   } else {
     // No sitemap in robots.txt — try default /sitemap.xml. When robots.txt hung,
     // this second, sequential wait is capped like the http fallback.
-    const sitemapTimeout = timedOut.has('/robots.txt') ? Math.min(HTTP_FALLBACK_TIMEOUT_CAP_MS, config.timeout) : config.timeout;
-    try {
-      const sitemapContent = await fetchFile('/sitemap.xml', sitemapTimeout);
-      if (sitemapContent) {
-        result.sitemapUrls.push(`${origin(domain, config.scheme)}/sitemap.xml`);
-        const normalized = sitemapContent
-          .replace(/<loc>[^<]*<\/loc>/g, '<loc>URL</loc>')
-          .replace(/<lastmod>[^<]*<\/lastmod>/g, '<lastmod>DATE</lastmod>');
-        result.sitemapHash = shortHash(normalizeWhitespace(normalized));
-      }
-    } catch {
-      // No sitemap — that's fine
+    const sitemapTimeout = timedOut.has('/robots.txt') ? Math.min(httpFallbackCap.ms, config.timeout) : config.timeout;
+    const sitemapContent = await fetchFile('/sitemap.xml', sitemapTimeout);
+    if (sitemapContent) {
+      result.sitemapUrls.push(`${origin(domain, config.scheme)}/sitemap.xml`);
+      result.sitemapHash = shortHash(normalizeSitemap(sitemapContent));
     }
     // Found at /sitemap.xml → found. Otherwise absent only when both answers were
     // definitive: an unreachable robots.txt may well have named a sitemap.
     sitemap = result.sitemapUrls.length > 0 ? 'found'
       : failed.has('/robots.txt') || failed.has('/sitemap.xml') ? 'unknown' : 'absent';
   }
+  result.sitemapState = sitemap === 'found' ? 'present' : sitemap;
   const robotsTxt: ProbeState = robots ? 'found' : failed.has('/robots.txt') ? 'unknown' : 'absent';
 
   if (ads) {
