@@ -317,7 +317,8 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
 
   const spf = dns.spf;
   if (!spf) {
-    if (dns.mx.length === 0 && inheritedEnforced) {
+    // A null MX (`0 .`) names no exchange: the host receives no mail, exactly as with no MX record.
+    if (mailExchanges(dns.mx).length === 0 && inheritedEnforced) {
       out.push({ name: 'SPF', rating: 'info', value: 'none', detail: `no MX; covered by ${inherited!.domain} DMARC sp=${inherited!.policy} — this host sends no mail and spoofed mail is ${inheritedVerb} by the organizational policy` });
     } else {
       out.push({ name: 'SPF', rating: 'missing', value: 'none', detail: 'No SPF record — any server can send mail as this domain (publish `v=spf1 -all` if the domain never sends)' });

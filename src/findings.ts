@@ -34,10 +34,22 @@ export function hintTarget(result: Pick<ScanResult, 'domain' | 'url'>): string {
   return isExplicitHttpTarget(result) ? `http://${result.domain}` : result.domain;
 }
 
+/** TLDs that are on the browser HSTS preload list as a whole (the registry's
+ *  "secure namespace" TLDs): every name under them is HTTPS-only in a browser
+ *  before the first request, so a header missing on one hop changes nothing.
+ *  Each entry is a `public-suffix` / `force-https` / `include_subdomains` row of
+ *  Chromium's transport_security_state_static.json (checked 2026-11-23). The
+ *  brand TLDs of that list are left out; a TLD missing here only keeps the finding. */
+export const HSTS_PRELOADED_TLDS: ReadonlySet<string> = new Set([
+  'app', 'boo', 'channel', 'dad', 'day', 'dev', 'esq', 'foo', 'ing', 'meme',
+  'mov', 'new', 'nexus', 'page', 'phd', 'prof', 'rsvp', 'zip',
+]);
+
 /** HTTPS redirect hops on the scanned host (or its `www.` twin) that sent no
  *  Strict-Transport-Security, on a host that sent none anywhere in the chain.
  *  An `http:` hop never counts (browsers ignore HSTS there); a host whose later
- *  hop or final response carries the header is covered and does not count. */
+ *  hop or final response carries the header is covered and does not count; a
+ *  host under a preloaded TLD (HSTS_PRELOADED_TLDS) is covered by the browser. */
 export function hopsWithoutHsts(result: Pick<ScanResult, 'domain' | 'http'>): HttpHop[] {
   const http = result.http;
   if (!http?.hops?.length) return [];
@@ -50,6 +62,7 @@ export function hopsWithoutHsts(result: Pick<ScanResult, 'domain' | 'http'>): Ht
   const bare = (h: string): string => h.replace(/^\[|\]$/g, '').replace(/^www\./, '');
   let target: string;
   try { target = bare(new URL(`http://${result.domain}`).hostname.toLowerCase()); } catch { return []; }
+  if (HSTS_PRELOADED_TLDS.has(target.slice(target.lastIndexOf('.') + 1))) return [];
   const covered = new Set<string>();
   for (const h of http.hops) {
     const host = httpsHost(h.url);

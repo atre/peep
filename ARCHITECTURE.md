@@ -83,14 +83,14 @@ peep/
 │       ├── affiliate-networks.ts
 │       ├── ad-networks.ts
 │       └── analytics-ids.ts
-├── test/                     # node --test, 40 files
+├── test/                     # node --test, 47 files
 ├── .github/workflows/ci.yml
 ├── CLAUDE.md                 # AI assistant project instructions
 ├── ARCHITECTURE.md           # This file
 └── README.md
 ```
 
-**36 source files, ~10,700 lines, 644 tests.**
+**36 source files, ~11,500 lines, 742 tests.**
 
 ## Data flow
 

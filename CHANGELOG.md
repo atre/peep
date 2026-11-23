@@ -1,16 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-11-23
+
+Fixes from two live-site reviews of 0.6.1, re-checked before release on loopback fixtures and on the reviewed sites. **Breaking for scripts:** a usage error now exits 64, not 1 (see CLI strictness). Isolation scores can drop: own asset paths and a shared security-header template are new correlation signals (see Correlation and identifiers). JSON changes are additive: `http.hops`, `fleet -j` `aliases`, `classify -j` `aliasOf`, `assetsSkipped`, `pageAudits[].redirectStatus` / `redirectedTo`, `assets.*Hashes[].hashOf`, `exposedIdentifiers[].kind` `profile` / `handle`, and in `diff -j` the `opsec_change` type and `compared.skipped`. One new finding id: `sec:<domain>/hsts-redirect-hop`.
+
+### Diff
 
 - `peep diff` compares the identity and linkage surface: JSON-LD types and `sameAs`, exposed e-mail addresses, form endpoints, `exposedIdentifiers`, the root canonical URL, the favicon hash, CAA records, the DNSSEC state, the WHOIS registrant organization, the TLS issuer and SAN list. A field is compared only when both files carry it. In `-j` these entries have the new type `opsec_change` (additive).
 - `peep diff` no longer stops on a field of an unexpected shape (for example `dns.dmarc` as a string): the field is skipped, the text report prints `skipped: <domain>: <field> (unexpected shape)`, `-j` carries `compared.skipped` (additive), and a clean diff with a skipped field says `No differences in the compared fields — N field(s) skipped.`
 - `peep diff` summary: a `--pages` route that appeared or disappeared counts as added / removed (was: changed). The entries keep `type: "page_change"`.
+
+### WHOIS and email auth
+
 - WHOIS fields are read from their own line: an empty `Registrant Organization:` (or any other field) stays empty instead of taking the next line's text — the registrant value feeds correlation.
 - An RDAP `429` is retried once, after the server's `Retry-After` (capped at 5 s; 2 s when the header is absent). A second `429` fails as before.
 - A host with no MX and no SPF sender (SPF absent, or exactly `v=spf1 -all`) rates a DKIM miss as info, not a warning, so `fleet` / `correlate` no longer list it as spoofable for "DKIM none". Missing SPF and DMARC stay crit.
 - `check --require-email-auth`: for such a host the DMARC fix is the null-sender set (`v=DMARC1; p=reject;`, `v=spf1 -all`, null MX `0 .`); a guessed `rua=mailto:postmaster@<domain>` is only suggested when the domain has an MX.
 - The DNS block prints `MX: none`, and names a null MX, instead of leaving the line out.
 - The DNSSEC warning states what the registry reports (`unsigned at the registry`) and both possible causes — off at the DNS host, or on but the DS record never reached the registry — instead of "enabling it".
+- A null MX (`0 .`) counts as no MX for the SPF row as well: a subdomain with a null MX, no SPF and an enforcing organizational DMARC policy rates SPF as info (`no MX; covered by …`), as it already did with no MX record at all.
 
 ### Fleet, classify, report
 
@@ -33,6 +41,7 @@
 
 - `scan`: a redirect hop shows its status — `Status: 301 → 200`, `Redirects: 301 → <Location>`. JSON gains `http.hops` (`{ url, status, hsts }` per followed redirect, same order as `http.redirectChain`).
 - An HTTPS redirect hop on the scanned host or its `www.` twin that sends no `Strict-Transport-Security` — on a host that sends none anywhere else in the chain — prints `~ HSTS: redirect hop <url> (<status>) sends no Strict-Transport-Security` in the HTTP block and is the `warn` finding `sec:<domain>/hsts-redirect-hop`. The security score still comes from the final response only.
+- A host under a TLD that is on the browser HSTS preload list as a whole (`.dev`, `.app`, `.page` and the other secure-namespace TLDs) gets neither the note nor the finding: browsers never contact it over plain HTTP. `http.hops[].hsts` still records what the hop sent.
 - `--pages`: a route that redirects says where and how — `/404.html → /404 (308)`; JSON `pageAudits[].redirectStatus` / `redirectedTo`.
 - SEO: Meta Description is skipped on a noindex page (root and `--pages` routes), like Canonical URL, Hreflang and Structured Data. It no longer lowers the score `--min-seo` judges; `seo.skipped` lists it first.
 - Text: a per-page `Canonical:` keeps its scheme; `Favicon:` and the other shortened asset URLs keep an explicit port.
@@ -45,6 +54,7 @@
 - `--min-score` and `--min-seo` accept a number from 0 to 100 only. `--min-score 101` was a gate that could never pass; `--min-score abc` silently became the default.
 - `peep report -j` (also `--json`, `-f json`) is refused: `report` has no JSON on stdout, and the flag used to be ignored. Use `report --out <file>.json`, `correlate -j` or `fleet -j`.
 - `peep <command> --help` lists the flags that command reads, instead of the same 89-line text for every command (`diff --help`: two flags). The flag list of the bare `peep help` is unchanged.
+- `correlate --brief` no longer quiets the fleet scan underneath: `--brief` is a mode of `scan`, `check` and `fleet`, and `correlate --help` does not list it. Use `-q`.
 - `check -v` lists only the security rows that cost points. Informational rows (the CORS `*` default, HTML comments, the CSP script allowlist) no longer appear under a 100/100 score.
 - When `--pages` is not given and the routes come from `fleet.yaml`, a stderr line says so: `Note: pages from ./fleet.yaml (N routes) — pass --pages to override.` `scan` under an `--only` list that names neither `html` nor `seo` does not audit those routes, and the note says that instead (`scan --only whois` no longer grows page audits because a `fleet.yaml` sits in the directory). An explicit `--pages` is always audited; `check`, `fleet`, `correlate` and `report` keep the fleet.yaml routes under any `--only` list.
 

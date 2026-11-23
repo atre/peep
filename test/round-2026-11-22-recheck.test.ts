@@ -341,7 +341,9 @@ test('a named sitemap that answers 200 with an HTML page is absent, and the deta
   try {
     const r = await scanDomain(s.target, { config: scanning(), adultScoreThreshold: 30, skipWhois: true, skipAssets: true, only: ['http', 'html', 'robots'] });
     assert.equal(r.robots?.sitemapState, 'absent');
-    assert.doesNotMatch(r.seo?.checks.find((c) => c.name === 'Sitemap')?.detail ?? '', /404|410/);
+    // The detail names the sitemap URL: take the loopback host:port out first, or a port such as 54041 reads as a status.
+    const detail = (r.seo?.checks.find((c) => c.name === 'Sitemap')?.detail ?? '').split(s.target).join('<host>');
+    assert.doesNotMatch(detail, /404|410/);
   } finally { await s.close(); }
 });
 

@@ -42,7 +42,10 @@ export async function cmdCorrelate(
     : config;
 
   // First, scan the entire fleet (show progress in text mode, suppress for JSON)
-  const fleetFlags = { ...flags, format: format === 'json' ? 'text' : format };
+  const fleetFlags: Record<string, string | boolean> = { ...flags, format: format === 'json' ? 'text' : format };
+  // `--brief` is a red-only mode of scan / check / fleet. correlate has none and its help
+  // does not list the flag, so it must not quiet the fleet scan underneath (`-q` does that).
+  delete fleetFlags.brief;
   const results = await cmdFleet(effectiveConfig, fleetFlags);
 
   if (format === 'text') {

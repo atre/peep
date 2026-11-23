@@ -476,7 +476,7 @@ Since 0.6.1: the `robots` block gains `sitemapState` (`present` / `absent` /
 `unknown` / `unverified`); `robots.fetchFailed` lists probes that got no
 definitive answer. Neither is a finding — read them from the report itself.
 
-After 0.6.1 (unreleased): `fleet -j` gains an optional top-level
+Since 0.7.0: `fleet -j` gains an optional top-level
 `aliases: [{ from, to }]`, present only when a scanned host redirects to
 another scanned host. `check.rollup[]` and the rollup `findings[]` then count
 that pair as one site (`totalDomains` is the number of sites); `results[]` and
@@ -513,22 +513,24 @@ One real record (`peep scan example.com --json | jq '.findings[] | select(.id | 
 - `whois.expiresIn` — days until the registration expires (negative = expired,
   `null` when unknown), present whenever the whois scanner ran.
 - `exposedIdentifiers[]` — `{ kind, value, source }`. `email`: DMARC `rua`/`ruf`,
-  CAA `iodef`, `security.txt` and the page itself. After 0.6.1 also `profile`
+  CAA `iodef`, `security.txt` and the page itself. Since 0.7.0 also `profile`
   (JSON-LD `sameAs` URLs, a `security.txt` `Contact:` URL) and `handle`
   (`twitter:site`, `twitter:creator`).
-- `assets.cssHashes[]` / `assets.jsHashes[]` — after 0.6.1 an entry whose `hash`
+- `assets.cssHashes[]` / `assets.jsHashes[]` — since 0.7.0 an entry whose `hash`
   is a hash of the URL, not of the content, carries `hashOf: "url"` (absent =
   content hash). The `correlate` / `report` JSON carries `assetsSkipped: true`
   when the run used `--skip-assets`.
 
-After 0.6.1 (unreleased): `http.hops` lists every followed redirect as
+Since 0.7.0: `http.hops` lists every followed redirect as
 `{ url, status, hsts }` — the request that answered, its 3xx status, and
 whether it sent `Strict-Transport-Security` — in the same order and length
 as `http.redirectChain`, which holds the raw `Location` values (there is no
 `http.redirects` key). An HTTPS hop on the scanned host or its `www.` twin
 that sends no HSTS, on a host that sends none anywhere else in the chain,
 is the `warn` finding `sec:<domain>/hsts-redirect-hop`; the security score
-is still computed from the final response only. A `--pages` route that
+is still computed from the final response only. A host under a TLD that is
+HSTS-preloaded as a whole (`.dev`, `.app`, `.page`, …) gets no such finding.
+A `--pages` route that
 redirected carries `pageAudits[].redirectStatus` (first hop) and
 `pageAudits[].redirectedTo` (final URL).
 
