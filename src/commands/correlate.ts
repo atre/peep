@@ -18,6 +18,16 @@ export function collapseRedirectAliases(results: ScanResult[]): { kept: ScanResu
   return { kept, aliases };
 }
 
+/** One site, one row: drop a redirect alias from a per-domain list when the host it lands on is in the same list. An alias whose target is not listed stays. */
+export function foldAliases<T extends { domain: string }>(rows: T[], aliases: Array<{ from: string; to: string }>): T[] {
+  const target = new Map(aliases.map((a) => [a.from, a.to]));
+  const present = new Set(rows.map((r) => r.domain));
+  return rows.filter((r) => {
+    const to = target.get(r.domain);
+    return to === undefined || !present.has(to);
+  });
+}
+
 export async function cmdCorrelate(
   domains: string[],
   config: PeepConfig,

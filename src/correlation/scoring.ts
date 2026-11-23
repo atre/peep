@@ -206,7 +206,7 @@ export function formatReportText(report: CorrelationReport): string {
   if (report.summary.medium > 0) lines.push(`  MEDIUM:   ${report.summary.medium}`);
   if (report.summary.low > 0) lines.push(`  LOW:      ${report.summary.low}`);
   if (Object.values(report.summary).every((v) => v === 0)) {
-    lines.push('  No correlation findings. Fleet looks clean.');
+    lines.push(report.skipped ? '  Not evaluated — correlation skipped.' : '  No correlation findings. Fleet looks clean.');
   }
   lines.push('');
 
@@ -233,7 +233,7 @@ export function formatReportText(report: CorrelationReport): string {
   }
 
   // Similarity matrix (if manageable size)
-  if (report.domains.length <= 20) {
+  if (!report.skipped && report.domains.length <= 20) {
     lines.push('Similarity Matrix');
     lines.push('-'.repeat(30));
     const maxLen = Math.max(...report.domains.map((d) => d.length));

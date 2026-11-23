@@ -140,7 +140,7 @@ peep check example.com --cluster clean
 |---|---|---|
 | `--format <text\|json>` | `-f` | Output format (default: `text`) |
 | | `-j` | Shorthand for `--format json` |
-| `--out <file>` | `-o` | Write output to file. `scan`/`classify` always write JSON; `correlate`/`report` write JSON for a `.json` path, otherwise the text report |
+| `--out <file>` | `-o` | Write output to file. `scan`/`classify` always write JSON; `correlate`/`report` write JSON for a `.json` path, otherwise the text report (for `report`: the Per-Site Summary, then the correlation report) |
 | `--config <path>` | `-c` | Custom `.peeprc` config path |
 | `--only <scanners>` | | Comma-separated list of scanners to run (also accepts derived `seo`). Works on `scan`, `fleet` and `check`; an explicit `whois` here overrides `scanning.whoisEnabled: false`. Under a partial run the SEO headline is marked `partial — n/12 checks evaluated` |
 | `--skip-whois` | | Skip WHOIS lookups |
@@ -295,6 +295,8 @@ The `correlate` and `report` commands compute a pairwise similarity matrix acros
 **Commodity vs. genuine signals**: Signals shared by "any Cloudflare + Astro" site (nameservers, MX, bulk-mailer SPF includes such as `_spf.google.com`/`sendgrid.net`, the hosted `plausible.io` script, popular webfonts, sitemap/robots templates, generic generator/server/cookie headers) are weighted low in the similarity matrix and discounted in the isolation score, so unrelated brands on the same stack don't read as linked. Operator-specific signals (favicon, TLS SAN, shared form/booking handle, first-party JS, analytics IDs) carry the most weight.
 
 **Coverage caveat**: sites whose fetch failed or that returned an error status contribute only DNS/TLS/WHOIS signals — none of their HTML, analytics or asset fingerprints were observed. The report lists them under `Coverage: n/N sites reachable` (JSON: `unreachable[]`) and the "looks good" verdict is annotated, so 7 dead sites out of 10 can't masquerade as a well-isolated fleet.
+
+**Redirect aliases**: a scanned host whose final URL lands on another scanned host (`www.example.com` → `example.com`) is the same site, not a second one. `correlate` and `report` leave it out of the pairwise matrix. `fleet` counts it once in its rollups: the spoofable, NOINDEX and error-status lists, `same check fails on N/M domains` (M counts sites), and `check.rollup[]` / `findings[]` of `fleet -j`. `classify` and the Per-Site Summary of `report` print one `→ <target> (same site)` line for it. Nothing is hidden: a failure or finding that only the alias has stays listed under the alias's own name, a clean-cluster violation on an alias is always printed, and the per-host data (`results[]`, `check.results[]`, every `classify -j` row) stays complete. When folding leaves fewer than two sites, correlation is skipped: the report says `Not evaluated — correlation skipped.` and prints no verdict and no matrix.
 
 The **isolation score** (0-100, higher = better) uses a normalized penalty formula:
 
@@ -467,6 +469,14 @@ warning-rated `sec:` rows are now `warn`.
 Since 0.6.1: the `robots` block gains `sitemapState` (`present` / `absent` /
 `unknown` / `unverified`); `robots.fetchFailed` lists probes that got no
 definitive answer. Neither is a finding — read them from the report itself.
+
+After 0.6.1 (unreleased): `fleet -j` gains an optional top-level
+`aliases: [{ from, to }]`, present only when a scanned host redirects to
+another scanned host. `check.rollup[]` and the rollup `findings[]` then count
+that pair as one site (`totalDomains` is the number of sites); `results[]` and
+`check.results[]` keep one entry per host. `classify -j` marks such a row with
+`aliasOf: "<target>"`, and `report --out <file>.json` carries the same
+optional `aliases`.
 
 - `peep scan <domain> -j` (one domain) — the report itself; `findings[]` is
   a field on it, same as any other `ScanResult` field. Shape since 0.3.0.

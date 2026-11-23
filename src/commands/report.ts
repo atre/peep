@@ -3,7 +3,7 @@ import { mapConcurrent } from '../concurrency.js';
 import { computeCorrelation } from '../correlation/matrix.js';
 import { buildReport, formatReportText, formatReportJson } from '../correlation/scoring.js';
 import { collapseRedirectAliases } from './correlate.js';
-import type { PeepConfig, ScanResult } from '../types.js';
+import type { CorrelationReport, PeepConfig, ScanResult } from '../types.js';
 import { c, formatDuration, getCluster, parsePagesFlag, realErrors, writeOutputFile } from '../utils.js';
 
 export async function cmdReport(
@@ -70,11 +70,9 @@ export async function cmdReport(
   const report = buildReport(kept, findings, matrix);
 
   // Per-site summary
-  console.log(`\n${c('bold', 'Per-Site Summary')}`);
-  console.log('-'.repeat(70));
-  for (const r of results) {
-    console.log(siteSummaryLine(r, config.fleet.clusters));
-  }
+  const summary = perSiteSummaryLines(results, aliases, config.fleet.clusters);
+  console.log(`\n${c('bold', summary[0])}`);
+  for (const line of summary.slice(1)) console.log(line);
 
   // Full correlation report
   console.log('');
@@ -84,8 +82,8 @@ export async function cmdReport(
   if (outFile) {
     const isJson = outFile.endsWith('.json');
     const content = isJson
-      ? JSON.stringify({ scans: results, correlation: report }, null, 2)
-      : formatReportText(report);
+      ? JSON.stringify({ scans: results, correlation: report, ...(aliases.length > 0 ? { aliases } : {}) }, null, 2)
+      : reportFileText(results, aliases, config.fleet.clusters, report);
     const fullPath = writeOutputFile(outFile, content);
     console.log(`\nReport written to ${c('cyan', fullPath)}`);
   }
@@ -98,6 +96,24 @@ export async function cmdReport(
   }
 }
 
+
+/** The Per-Site Summary block: heading, rule, then one row per host. A host that redirects to another scanned host is one `→ target (same site)` line. */
+export function perSiteSummaryLines(results: ScanResult[], aliases: Array<{ from: string; to: string }>, clusters: Record<string, string[]>): string[] {
+  const target = new Map(aliases.map((a) => [a.from, a.to]));
+  const lines = ['Per-Site Summary', '-'.repeat(70)];
+  for (const r of results) {
+    const to = target.get(r.domain);
+    if (to === undefined) { lines.push(siteSummaryLine(r, clusters)); continue; }
+    const errCount = realErrors(r.errors).length;
+    lines.push(`  ${r.domain.padEnd(28)} ${c('dim', `→ ${to} (same site)`)}${errCount > 0 ? ` ${c('yellow', `${errCount}err`)}` : ''}`);
+  }
+  return lines;
+}
+
+/** What `report --out <file>` writes for a non-JSON path: the Per-Site Summary, then the correlation report — the text stdout shows, without colour codes. */
+export function reportFileText(results: ScanResult[], aliases: Array<{ from: string; to: string }>, clusters: Record<string, string[]>, report: CorrelationReport): string {
+  return [...perSiteSummaryLines(results, aliases, clusters), '', formatReportText(report)].join('\n').replace(/\x1b\[[0-9;]*m/g, '');
+}
 
 /** One per-site line of the `report` summary; the number is the adult-content score, labelled as such. */
 export function siteSummaryLine(r: ScanResult, clusters: Record<string, string[]>): string {

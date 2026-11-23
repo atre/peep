@@ -199,19 +199,30 @@ export function toFindings(result: ScanResult): Finding[] {
  * shared stays as-is, in input order. Text equivalent: `rollupCheckFailures()`
  * in commands/fleet.ts (that one groups `check` failure strings, not findings).
  */
-export function rollupFindings(results: ScanResult[]): Finding[] {
-  const totalDomains = results.length;
+export function rollupFindings(results: ScanResult[], aliases: Array<{ from: string; to: string }> = []): Finding[] {
+  // A host that redirects to another scanned host is the same site: it leaves the
+  // denominator, and a finding it shares with that site is counted and listed once.
+  const scanned = new Set(results.map((r) => r.domain));
+  const siteOf = new Map(aliases.filter((a) => scanned.has(a.to)).map((a) => [a.from, a.to]));
+  const totalDomains = results.filter((r) => !siteOf.has(r.domain)).length;
+  const ordered = [...results.filter((r) => !siteOf.has(r.domain)), ...results.filter((r) => siteOf.has(r.domain))];
+  const firstOnSite = new Map<string, string>();
+  const folded = new Set<Finding>();
   const idKey = (id: string): { prefix: string; slug: string } | null => {
     const m = /^([^:]+):[^/]+\/(.+)$/.exec(id);
     return m ? { prefix: m[1], slug: m[2] } : null;
   };
 
   const groups = new Map<string, { prefix: string; slug: string; members: Array<{ domain: string; finding: Finding }> }>();
-  for (const r of results) {
+  for (const r of ordered) {
+    const site = siteOf.get(r.domain) ?? r.domain;
     for (const f of r.findings ?? []) {
       const k = idKey(f.id);
       if (!k) continue;
       const key = `${k.prefix}:*/${k.slug}`;
+      const first = firstOnSite.get(`${site}\n${key}`);
+      if (first !== undefined && first !== r.domain) { folded.add(f); continue; }
+      firstOnSite.set(`${site}\n${key}`, r.domain);
       let g = groups.get(key);
       if (!g) {
         g = { prefix: k.prefix, slug: k.slug, members: [] };
@@ -250,6 +261,7 @@ export function rollupFindings(results: ScanResult[]): Finding[] {
   const rest: Finding[] = [];
   for (const r of results) {
     for (const f of r.findings ?? []) {
+      if (folded.has(f)) continue;
       const k = idKey(f.id);
       const key = k ? `${k.prefix}:*/${k.slug}` : null;
       if (key && rolledKeys.has(key)) continue;

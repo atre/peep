@@ -2,6 +2,7 @@ import { scanDomain, type ScanOptions } from '../scanners/index.js';
 import { mapConcurrent } from '../concurrency.js';
 import { evaluateCheck, buildCheckGateOptions } from './check.js';
 import { rollupFindings, checkFindings } from '../findings.js';
+import { collapseRedirectAliases, foldAliases } from './correlate.js';
 import type { PeepConfig, ScanResult, OutputFormat, Finding } from '../types.js';
 import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, classifyCheckFailure, isFetchFailedFailure, realErrors, hasNoRegistrableDomain, type EmailAuthCheck } from '../utils.js';
 
@@ -47,17 +48,23 @@ export function attachCheckFindings(results: ScanResult[], checkResults: FleetCh
   }
 }
 
-export function rollupCheckFailures(results: FleetCheckResult[]): FailureRollupEntry[] {
-  const totalDomains = results.length;
+export function rollupCheckFailures(results: FleetCheckResult[], aliases: Array<{ from: string; to: string }> = []): FailureRollupEntry[] {
+  // A host that redirects to another scanned host is the same site: it leaves the
+  // denominator, and a failure it shares with that site counts once.
+  const scanned = new Set(results.map((r) => r.domain));
+  const siteOf = new Map(aliases.filter((a) => scanned.has(a.to)).map((a) => [a.from, a.to]));
+  const totalDomains = results.filter((r) => !siteOf.has(r.domain)).length;
+  const ordered = [...results.filter((r) => !siteOf.has(r.domain)), ...results.filter((r) => siteOf.has(r.domain))];
   const byKey = new Map<string, { route: string | null; name: string; domains: string[]; fetchFailed: string[] }>();
+  const seenOnSite = new Set<string>();
 
-  for (const r of results) {
-    const seenInDomain = new Set<string>();
+  for (const r of ordered) {
+    const site = siteOf.get(r.domain) ?? r.domain;
     for (const failure of r.failures) {
       const { route, name } = classifyCheckFailure(failure);
       const key = route ? `${route}\0${name}` : name;
-      if (seenInDomain.has(key)) continue; // one domain counts once per check, even if it fired twice
-      seenInDomain.add(key);
+      if (seenOnSite.has(`${site}\n${key}`)) continue; // one site counts once per check, even if it fired twice or on its alias too
+      seenOnSite.add(`${site}\n${key}`);
       let entry = byKey.get(key);
       if (!entry) {
         entry = { route, name, domains: [], fetchFailed: [] };
@@ -104,8 +111,21 @@ export function rollupDisplayName(e: FailureRollupEntry): string {
 export function fleetEnvelope(
   results: ScanResult[],
   check: { results: FleetCheckResult[]; rollup: FailureRollupEntry[] },
-): { results: ScanResult[]; check: { results: FleetCheckResult[]; rollup: FailureRollupEntry[] }; findings: Finding[] } {
-  return { results, check, findings: rollupFindings(results) };
+  aliases: Array<{ from: string; to: string }> = [],
+): { results: ScanResult[]; check: { results: FleetCheckResult[]; rollup: FailureRollupEntry[] }; findings: Finding[]; aliases?: Array<{ from: string; to: string }> } {
+  return { results, check, findings: rollupFindings(results, aliases), ...(aliases.length > 0 ? { aliases } : {}) };
+}
+
+/** Sites with weak or missing email authentication, one row per site: a redirect alias is dropped when the host it lands on is listed too. */
+export function spoofableSites(results: ScanResult[], aliases: Array<{ from: string; to: string }> = []): Array<{ domain: string; why: string }> {
+  const rows = results
+    .map((r) => ({ domain: r.domain, checks: emailAuthChecks(r.dns, hasNoRegistrableDomain(r)) }))
+    .filter((x): x is { domain: string; checks: EmailAuthCheck[] } => !!x.checks && x.checks.some((ch) => ch.rating !== 'good' && ch.rating !== 'info'))
+    .map((x) => ({
+      domain: x.domain,
+      why: x.checks.filter((ch) => ch.rating !== 'good' && ch.rating !== 'info').map((ch) => `${ch.name} ${ch.rating === 'missing' ? 'missing' : ch.value}`).join(', '),
+    }));
+  return foldAliases(rows, aliases);
 }
 
 /**
@@ -195,7 +215,8 @@ export async function cmdFleet(
     return { domain: r.domain, passed: failures.length === 0, failures, notes };
   });
   attachCheckFindings(results, checkResults);
-  const rollup = rollupCheckFailures(checkResults);
+  const { aliases } = collapseRedirectAliases(results);
+  const rollup = rollupCheckFailures(checkResults, aliases);
 
   if (format === 'text') {
     if (!quiet) {
@@ -203,6 +224,7 @@ export async function cmdFleet(
     }
     const errCount = results.reduce((sum, r) => sum + realErrors(r.errors).length, 0);
     if (errCount > 0) console.error(`  ${c('yellow', `${errCount} total errors across fleet`)}`);
+    for (const a of aliases) console.error(`${quiet ? '' : '  '}${c('dim', `${a.from} → ${a.to} (same site, counted once)`)}`);
 
     const adultOnClean = results.filter((r) => {
       if (!r.content?.isAdult) return false;
@@ -213,7 +235,7 @@ export async function cmdFleet(
       console.error(`  ${c('red', `${adultOnClean.length} clean-cluster sites with adult content!`)}`);
     }
 
-    const downSites = results.filter((r) => isErrorStatus(r.http?.statusCode));
+    const downSites = foldAliases(results.filter((r) => isErrorStatus(r.http?.statusCode)), aliases);
     if (downSites.length > 0) {
       const label = quiet ? '' : '  ';
       console.error(`${label}${c('red', `${downSites.length} site(s) returning an error status:`)}`);
@@ -225,19 +247,14 @@ export async function cmdFleet(
 
     // Email posture: a fleet-level list of spoofable domains (no SPF/DMARC or
     // DMARC p=none) — the same fact per-domain in `scan`, rolled up here.
-    const spoofable = results
-      .map((r) => ({ domain: r.domain, checks: emailAuthChecks(r.dns, hasNoRegistrableDomain(r)) }))
-      .filter((x): x is { domain: string; checks: EmailAuthCheck[] } => !!x.checks && x.checks.some((ch) => ch.rating !== 'good' && ch.rating !== 'info'));
+    const spoofable = spoofableSites(results, aliases);
     if (spoofable.length > 0) {
       const label = quiet ? '' : '  ';
       console.error(`${label}${c('yellow', `${spoofable.length} site(s) with weak or missing email authentication (spoofable):`)}`);
-      for (const x of spoofable) {
-        const why = x.checks.filter((ch) => ch.rating !== 'good' && ch.rating !== 'info').map((ch) => `${ch.name} ${ch.rating === 'missing' ? 'missing' : ch.value}`).join(', ');
-        console.error(`    ${x.domain.padEnd(30)} ${why}`);
-      }
+      for (const x of spoofable) console.error(`    ${x.domain.padEnd(30)} ${x.why}`);
     }
 
-    const noindexSites = results.filter((r) => r.isNoindex);
+    const noindexSites = foldAliases(results.filter((r) => r.isNoindex), aliases);
     if (noindexSites.length > 0) {
       const label = quiet ? '' : '  ';
       console.error(`${label}${c('yellow', `${noindexSites.length} site(s) still NOINDEX (placeholder/staging):`)}`);
@@ -274,7 +291,7 @@ export async function cmdFleet(
       }
     }
   } else if (format === 'json') {
-    console.log(JSON.stringify(fleetEnvelope(results, { results: checkResults, rollup }), null, 2));
+    console.log(JSON.stringify(fleetEnvelope(results, { results: checkResults, rollup }, aliases), null, 2));
   }
 
   return results;

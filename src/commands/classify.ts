@@ -2,6 +2,7 @@ import { scanDomain } from '../scanners/index.js';
 import { mapConcurrent } from '../concurrency.js';
 import type { PeepConfig, OutputFormat } from '../types.js';
 import { c, severityColor, getCluster, writeOutputFile, isAdultCluster, describeHttpStatus, isErrorStatus } from '../utils.js';
+import { collapseRedirectAliases } from './correlate.js';
 
 export async function cmdClassify(
   domains: string[],
@@ -30,6 +31,9 @@ export async function cmdClassify(
     });
   });
 
+  // A host that redirects to another scanned host (www → apex) is the same site.
+  const aliasOf = new Map(collapseRedirectAliases(results).aliases.map((a) => [a.from, a.to]));
+
   // classify only has a structured (JSON) serialization, used for both --out and -j
   const output = results.map((r) => ({
     domain: r.domain,
@@ -44,6 +48,7 @@ export async function cmdClassify(
     affiliateLinks: r.content?.affiliateLinks ?? [],
     adNetworks: r.content?.adNetworks ?? [],
     cluster: getCluster(r.domain, config.fleet.clusters),
+    ...(aliasOf.has(r.domain) ? { aliasOf: aliasOf.get(r.domain) } : {}),
   }));
 
   if (outFile) {
@@ -90,6 +95,12 @@ export async function cmdClassify(
 
     // Flag violations: adult content on clean cluster
     const violation = isCleanCluster && cls.isAdult;
+    const sameSiteAs = aliasOf.get(r.domain);
+    if (sameSiteAs !== undefined && !violation) {
+      // One site, one verdict. A violation is never folded.
+      console.log(`  ${r.domain.padEnd(30)} ${c('dim', `→ ${sameSiteAs} (same site)`)}`);
+      continue;
+    }
     if (violation) violations++;
 
     const prefix = violation ? c('red', 'VIOLATION ') : '  ';

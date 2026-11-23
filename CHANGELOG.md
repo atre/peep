@@ -12,6 +12,13 @@
 - The DNS block prints `MX: none`, and names a null MX, instead of leaving the line out.
 - The DNSSEC warning states what the registry reports (`unsigned at the registry`) and both possible causes — off at the DNS host, or on but the DS record never reached the registry — instead of "enabling it".
 
+### Fleet, classify, report
+
+- `fleet`, `classify` and `report` treat a host that redirects to another scanned host (`www` → apex) as the same site, as `correlate` already did. `fleet` counts it once in the spoofable, NOINDEX and error-status lists and in the deploy-gate rollup (`same check fails on N/M domains` counts sites) and prints `<alias> → <target> (same site, counted once)`; `classify` and the Per-Site Summary of `report` print one `→ <target> (same site)` line. A failure or finding only the alias has stays under the alias's name, and a clean-cluster violation on an alias is never folded.
+- JSON, additive: `fleet -j` gains `aliases: [{ from, to }]` when there are any, and its `check.rollup[]` and rollup `findings[]` count sites (`results[]` and `check.results[]` keep one entry per host); `classify -j` marks an alias row with `aliasOf`; `report --out <file>.json` gains the same `aliases`.
+- A skipped correlation (fewer than two sites) no longer prints `No correlation findings. Fleet looks clean.` or a 1×1 similarity matrix; the summary says `Not evaluated — correlation skipped.`
+- `report --out <file>` with a non-JSON path now holds the Per-Site Summary above the correlation report, as stdout shows it.
+
 ## 0.6.1 — 2026-11-23
 
 Fixes from a pre-release re-check of 0.6.0 on loopback fixtures. JSON changes are additive: `robots.sitemapState`, `check.rollup[].fetchFailed`, and `check -j --only …` now carries `http` where it was null. No finding id was renamed; `scan` and `fleet` exit codes are unchanged; `check` now exits 1 in the cases its bullets below list. An IP-literal target no longer gets `email:` and `scan:<d>/whois` findings, and `seo:<d>/sitemap` can now appear for a named sitemap that does not exist.
