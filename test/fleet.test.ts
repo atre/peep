@@ -72,7 +72,7 @@ function scanNoDmarc(domain: string): ScanResult {
     duration: 100,
     isNoindex: false,
     dns: {
-      a: [], aaaa: [], mx: [], txt: [], ns: [], cname: [],
+      a: [], aaaa: [], mx: [{ exchange: `mx.${domain}`, priority: 10 }], txt: [], ns: [], cname: [],
       googleVerification: null, microsoftVerification: null, facebookVerification: null,
       spf: { raw: 'v=spf1 -all', includes: [], ip4: [], ip6: [], redirect: null, all: '-all' },
       dmarc: null, // no _dmarc record → "DMARC missing" failure

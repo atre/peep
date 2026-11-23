@@ -119,7 +119,7 @@ test('B4: a domain that does send (include / mx / a terms, or DMARC not reject) 
     ['v=spf1 -all', 'v=DMARC1; p=reject; pct=50'],
     ['v=spf1 ~all', 'v=DMARC1; p=reject'],
   ]) {
-    const d = dns({ spf: parseSpf(spf), dmarc: parseDmarc(dmarc) });
+    const d = dns({ mx: [{ exchange: 'mx.example.com', priority: 10 }], spf: parseSpf(spf), dmarc: parseDmarc(dmarc) });
     const ids = toFindings(scan('example.com', { dns: d })).map((f) => f.id);
     assert.ok(ids.includes('email:example.com/dkim'), `${spf} / ${dmarc}: ${JSON.stringify(ids)}`);
   }

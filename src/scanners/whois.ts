@@ -129,15 +129,31 @@ async function queryWhois(domain: string, server?: string): Promise<string> {
   return stdout;
 }
 
-/** Exported for tests (`fetchImpl` is the seam — no network in the suite). */
-export async function queryRdap(baseUrl: string, domain: string, fetchImpl: typeof fetch = fetch): Promise<WhoisResult> {
+const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Wait before the single RDAP retry after a 429: the server's `Retry-After`
+ *  in whole seconds, capped at 5 s; 2 s when the header is absent or not a
+ *  whole number (an HTTP-date is not parsed). */
+export function rdapRetryDelayMs(retryAfter: string | null): number {
+  const v = retryAfter?.trim() ?? '';
+  return Math.min(/^\d+$/.test(v) ? Number(v) : 2, 5) * 1000;
+}
+
+/** Exported for tests (`fetchImpl` and `sleepImpl` are the seams — no network and no waiting in the suite). */
+export async function queryRdap(baseUrl: string, domain: string, fetchImpl: typeof fetch = fetch, sleepImpl: (ms: number) => Promise<void> = sleepMs): Promise<WhoisResult> {
   if (!VALID_DOMAIN_RE.test(domain)) throw new Error(`Invalid domain for RDAP: ${domain}`);
   const url = `${baseUrl}${encodeURIComponent(domain)}`;
-  const resp = await fetchImpl(url, {
+  const request = (): Promise<Response> => fetchImpl(url, {
     headers: { Accept: 'application/rdap+json', 'User-Agent': RDAP_USER_AGENT },
     redirect: 'follow',
     signal: AbortSignal.timeout(10000),
   });
+  let resp = await request();
+  // Rate-limited: one retry after the server's Retry-After (capped), never a loop.
+  if (resp.status === 429) {
+    await sleepImpl(rdapRetryDelayMs(resp.headers.get('retry-after')));
+    resp = await request();
+  }
 
   if (!resp.ok) {
     throw new Error(`RDAP query failed: ${resp.status}`);
@@ -248,18 +264,20 @@ interface RdapResponse {
   };
 }
 
-function parseWhois(raw: string): Omit<WhoisResult, 'raw'> {
+/** Exported for tests. Every value is read from its own line: `[ \t]*` never
+ *  crosses the line end, so an empty field is null, not the next line's text. */
+export function parseWhois(raw: string): Omit<WhoisResult, 'raw'> {
   return {
-    registrar: extract(raw, /Registrar:\s*(.+)/i) ?? extract(raw, /Sponsoring Registrar:\s*(.+)/i),
-    createdDate: extract(raw, /Creation Date:\s*(.+)/i) ?? extract(raw, /Created Date:\s*(.+)/i) ?? extract(raw, /Registration Date:\s*(.+)/i),
-    updatedDate: extract(raw, /Updated Date:\s*(.+)/i) ?? extract(raw, /Last Updated:\s*(.+)/i),
-    expiryDate: extract(raw, /Expir(?:y|ation) Date:\s*(.+)/i) ?? extract(raw, /Registry Expiry Date:\s*(.+)/i),
+    registrar: extract(raw, /Registrar:[ \t]*(\S[^\r\n]*)/i) ?? extract(raw, /Sponsoring Registrar:[ \t]*(\S[^\r\n]*)/i),
+    createdDate: extract(raw, /Creation Date:[ \t]*(\S[^\r\n]*)/i) ?? extract(raw, /Created Date:[ \t]*(\S[^\r\n]*)/i) ?? extract(raw, /Registration Date:[ \t]*(\S[^\r\n]*)/i),
+    updatedDate: extract(raw, /Updated Date:[ \t]*(\S[^\r\n]*)/i) ?? extract(raw, /Last Updated:[ \t]*(\S[^\r\n]*)/i),
+    expiryDate: extract(raw, /Expir(?:y|ation) Date:[ \t]*(\S[^\r\n]*)/i) ?? extract(raw, /Registry Expiry Date:[ \t]*(\S[^\r\n]*)/i),
     // Some registries repeat Name Server lines across registry/registrar sections
     // of the same response — dedupe so downstream output doesn't show doubles.
-    nameservers: [...new Set(extractAll(raw, /Name Server:\s*(.+)/gi).map((s) => s.trim().toLowerCase()))],
-    registrantOrg: extract(raw, /Registrant Organization:\s*(.+)/i),
-    registrantCountry: extract(raw, /Registrant Country:\s*(.+)/i),
-    dnssec: extract(raw, /DNSSEC:\s*(.+)/i),
+    nameservers: [...new Set(extractAll(raw, /Name Server:[ \t]*(\S[^\r\n]*)/gi).map((s) => s.trim().toLowerCase()))],
+    registrantOrg: extract(raw, /Registrant Organization:[ \t]*(\S[^\r\n]*)/i),
+    registrantCountry: extract(raw, /Registrant Country:[ \t]*(\S[^\r\n]*)/i),
+    dnssec: extract(raw, /DNSSEC:[ \t]*(\S[^\r\n]*)/i),
   };
 }
 

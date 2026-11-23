@@ -104,7 +104,7 @@ test('scanDns: host with its own _dmarc record does not expose dmarcOrg; apex ne
 
 test('emailAuthChecks: no MX + enforcing inherited DMARC → SPF info, DMARC info (never missing)', () => {
   const checks = emailAuthChecks(dns({ mx: [], dmarcOrg: enforcingOrg }))!;
-  assert.deepEqual(checks.map((c) => [c.name, c.rating]), [['SPF', 'info'], ['DMARC', 'info'], ['DKIM', 'warning']]);
+  assert.deepEqual(checks.map((c) => [c.name, c.rating]), [['SPF', 'info'], ['DMARC', 'info'], ['DKIM', 'info']]);
   assert.equal(checks[0].value, 'none');
   assert.match(checks[0].detail, /^no MX; covered by example\.com DMARC sp=reject/);
   assert.equal(checks[1].value, 'inherited from example.com sp=reject');
@@ -126,13 +126,13 @@ test('emailAuthChecks: MX present → SPF stays missing even under an enforcing 
 });
 
 test('emailAuthChecks: dmarcOrg null (subdomain, no org record) and absent (apex / old JSON) → unchanged: both missing', () => {
-  assert.deepEqual(emailAuthChecks(dns({ dmarcOrg: null }))!.map((c) => c.rating), ['missing', 'missing', 'warning']);
-  assert.deepEqual(emailAuthChecks(dns())!.map((c) => c.rating), ['missing', 'missing', 'warning']);
+  assert.deepEqual(emailAuthChecks(dns({ dmarcOrg: null }))!.map((c) => c.rating), ['missing', 'missing', 'info']);
+  assert.deepEqual(emailAuthChecks(dns())!.map((c) => c.rating), ['missing', 'missing', 'info']);
 });
 
 test('emailAuthChecks: own SPF + own DMARC unaffected by a stray dmarcOrg', () => {
   const checks = emailAuthChecks(dns({ spf: parseSpf('v=spf1 -all'), dmarc: parseDmarc('v=DMARC1; p=quarantine'), dmarcOrg: enforcingOrg }))!;
-  assert.deepEqual(checks.map((c) => c.rating), ['good', 'good', 'warning']);
+  assert.deepEqual(checks.map((c) => c.rating), ['good', 'good', 'info']);
   assert.equal(checks[1].value, 'p=quarantine');
 });
 
@@ -147,7 +147,7 @@ const gatedHttp: NonNullable<ScanResult['http']> = {
 };
 
 test('toFindings: gated subdomain covered by the org DMARC → auth-gated finding, no SPF/DMARC findings (DKIM informational warn unchanged)', () => {
-  const findings = toFindings(scan({ dns: dns({ dmarcOrg: enforcingOrg }), http: gatedHttp }));
+  const findings = toFindings(scan({ dns: dns({ spf: parseSpf('v=spf1 include:_spf.example.net -all'), dmarcOrg: enforcingOrg }), http: gatedHttp }));
   const ids = findings.map((f) => f.id);
   assert.ok(ids.includes('sec:staging.example.com/auth-gated'));
   assert.ok(!ids.some((id) => id.endsWith('/spf') || id.endsWith('/dmarc')), `inherited coverage must not fire SPF/DMARC findings, got ${ids.join(', ')}`);
@@ -168,7 +168,7 @@ test('check --require-email-auth: passes on a no-MX subdomain covered by an enfo
 });
 
 test('check --require-email-auth: inherited sp=none fails as weak, with the fix record', () => {
-  const r = evaluateCheck('staging.example.com', scan({ dns: dns({ dmarcOrg: { domain: 'example.com', record: parseDmarc('v=DMARC1; p=none') } }) }), {}, gate);
+  const r = evaluateCheck('staging.example.com', scan({ dns: dns({ mx: [{ exchange: 'mx.example.com', priority: 10 }], dmarcOrg: { domain: 'example.com', record: parseDmarc('v=DMARC1; p=none') } }) }), {}, gate);
   assert.equal(r.failures.length, 2);
   assert.match(r.failures[0], /^SPF missing/);
   assert.match(r.failures[1], /^DMARC weak/);

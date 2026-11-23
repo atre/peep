@@ -71,7 +71,7 @@ test('emailAuthChecks: null when dns scanner did not run or is a pre-0.2 JSON', 
 });
 
 test('emailAuthChecks: no SPF + no DMARC → both missing, DKIM warning (none probed)', () => {
-  const checks = emailAuthChecks(dns())!;
+  const checks = emailAuthChecks(dns({ mx: [{ exchange: 'mx.example.com', priority: 10 }] }))!;
   assert.deepEqual(checks.map((c) => [c.name, c.rating]), [['SPF', 'missing'], ['DMARC', 'missing'], ['DKIM', 'warning']]);
 });
 
@@ -134,7 +134,7 @@ test('check --require-email-auth: p=none is a failure (weak), -all + reject pass
 });
 
 test('check --require-email-auth: DMARC failure carries a copy-pasteable fix with the literal record', () => {
-  const r = evaluateCheck('example.com', scan({ dns: dns({ spf: parseSpf('v=spf1 -all'), dmarc: parseDmarc('v=DMARC1; p=none') }) }), {}, gate);
+  const r = evaluateCheck('example.com', scan({ dns: dns({ mx: [{ exchange: 'mx.example.com', priority: 10 }], spf: parseSpf('v=spf1 -all'), dmarc: parseDmarc('v=DMARC1; p=none') }) }), {}, gate);
   const dmarcFailure = r.failures.find((f) => f.startsWith('DMARC'))!;
   assert.match(dmarcFailure, /v=DMARC1; p=quarantine/, 'must contain the literal record to set');
   assert.match(dmarcFailure, /rua=mailto:postmaster@example\.com/, 'falls back to a per-domain placeholder when no real contact is known');
@@ -147,7 +147,7 @@ test('check --require-email-auth: DMARC fix prefers a real known rua over the pl
 });
 
 test('check --require-email-auth: missing DMARC gets the same fix suggestion, no DMARC → nothing to fix once at reject', () => {
-  const missing = evaluateCheck('example.com', scan({ dns: dns() }), {}, gate);
+  const missing = evaluateCheck('example.com', scan({ dns: dns({ mx: [{ exchange: 'mx.example.com', priority: 10 }] }) }), {}, gate);
   const missingFailure = missing.failures.find((f) => f.startsWith('DMARC'))!;
   assert.match(missingFailure, /v=DMARC1; p=quarantine/);
 

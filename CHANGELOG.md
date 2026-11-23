@@ -5,6 +5,12 @@
 - `peep diff` compares the identity and linkage surface: JSON-LD types and `sameAs`, exposed e-mail addresses, form endpoints, `exposedIdentifiers`, the root canonical URL, the favicon hash, CAA records, the DNSSEC state, the WHOIS registrant organization, the TLS issuer and SAN list. A field is compared only when both files carry it. In `-j` these entries have the new type `opsec_change` (additive).
 - `peep diff` no longer stops on a field of an unexpected shape (for example `dns.dmarc` as a string): the field is skipped, the text report prints `skipped: <domain>: <field> (unexpected shape)`, `-j` carries `compared.skipped` (additive), and a clean diff with a skipped field says `No differences in the compared fields — N field(s) skipped.`
 - `peep diff` summary: a `--pages` route that appeared or disappeared counts as added / removed (was: changed). The entries keep `type: "page_change"`.
+- WHOIS fields are read from their own line: an empty `Registrant Organization:` (or any other field) stays empty instead of taking the next line's text — the registrant value feeds correlation.
+- An RDAP `429` is retried once, after the server's `Retry-After` (capped at 5 s; 2 s when the header is absent). A second `429` fails as before.
+- A host with no MX and no SPF sender (SPF absent, or exactly `v=spf1 -all`) rates a DKIM miss as info, not a warning, so `fleet` / `correlate` no longer list it as spoofable for "DKIM none". Missing SPF and DMARC stay crit.
+- `check --require-email-auth`: for such a host the DMARC fix is the null-sender set (`v=DMARC1; p=reject;`, `v=spf1 -all`, null MX `0 .`); a guessed `rua=mailto:postmaster@<domain>` is only suggested when the domain has an MX.
+- The DNS block prints `MX: none`, and names a null MX, instead of leaving the line out.
+- The DNSSEC warning states what the registry reports (`unsigned at the registry`) and both possible causes — off at the DNS host, or on but the DS record never reached the registry — instead of "enabling it".
 
 ## 0.6.1 — 2026-11-23
 

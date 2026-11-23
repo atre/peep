@@ -272,6 +272,23 @@ export interface EmailAuthCheck {
   detail: string;
 }
 
+/** MX records that name a real exchange — a null MX (RFC 7505, `0 .`) accepts no mail and is left out. */
+export function mailExchanges(mx: DnsResult['mx']): DnsResult['mx'] {
+  return mx.filter((m) => m.exchange !== '' && m.exchange !== '.');
+}
+
+/**
+ * No mail exchange and no SPF sender (SPF absent, or exactly `v=spf1 -all`):
+ * nothing indicates this host sends mail. Decides the DKIM rating and the
+ * DMARC fix advice — it never softens a missing SPF or DMARC record.
+ */
+export function sendsNoMail(dns: Pick<DnsResult, 'mx' | 'spf'>): boolean {
+  if (mailExchanges(dns.mx).length > 0) return false;
+  if (!dns.spf) return true;
+  const terms = dns.spf.raw.trim().toLowerCase().split(/\s+/).slice(1);
+  return terms.length === 1 && terms[0] === '-all';
+}
+
 /**
  * Judge a domain's SPF + DMARC posture from the dns scanner output. Returns
  * null when the dns scanner didn't run (or is a pre-0.2 JSON without the
@@ -357,6 +374,8 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
     out.push({ name: 'DKIM', rating: 'good', value: dkim.map((d) => d.selector).join(', '), detail: `DKIM key found at selector(s): ${dkim.map((d) => d.selector).join(', ')}` });
   } else if (nullSender) {
     out.push({ name: 'DKIM', rating: 'info', value: 'none', detail: 'null-sender domain (SPF -all, DMARC p=reject) — sends no mail, DKIM not expected' });
+  } else if (sendsNoMail(dns)) {
+    out.push({ name: 'DKIM', rating: 'info', value: 'none', detail: 'no MX and no SPF sender — nothing indicates this host sends mail, DKIM not expected' });
   } else {
     out.push({ name: 'DKIM', rating: 'warning', value: 'none', detail: `no DKIM at common selectors (probed: ${DKIM_SELECTORS.join(', ')})` });
   }
@@ -381,19 +400,25 @@ export function dmarcFixSuggestion(domain: string, r: ScanResult): string | null
 
   const identifiers = collectExposedIdentifiers(r);
   const bySource = (source: string) => identifiers.find((i) => i.source === source)?.value;
-  const rua = bySource('DNS DMARC rua') ?? bySource('security.txt Contact') ?? bySource('DNS CAA iodef') ?? bySource('HTML mailto') ?? `postmaster@${domain}`;
+  // A guessed postmaster@<domain> is offered only when the domain has a mail exchange to receive it.
+  const rua = bySource('DNS DMARC rua') ?? bySource('security.txt Contact') ?? bySource('DNS CAA iodef') ?? bySource('HTML mailto')
+    ?? (mailExchanges(r.dns.mx).length > 0 ? `postmaster@${domain}` : null);
+  const ruaTag = rua ? `; rua=mailto:${rua}` : '';
 
   if (!dmarc) {
-    return `→ fix: set _dmarc TXT "v=DMARC1; p=quarantine; rua=mailto:${rua}"`;
+    if (sendsNoMail(r.dns)) {
+      return '→ fix: no MX and no SPF sender — publish the null-sender set: _dmarc TXT "v=DMARC1; p=reject;" · TXT "v=spf1 -all" · MX "0 ."';
+    }
+    return `→ fix: set _dmarc TXT "v=DMARC1; p=quarantine${ruaTag}"`;
   }
   if (dmarc.policy === 'reject' || dmarc.policy === 'quarantine') {
     if (dmarc.pct !== null && dmarc.pct < 100) {
-      return `→ fix: set _dmarc TXT "v=DMARC1; p=${dmarc.policy}; pct=100; rua=mailto:${rua}"`;
+      return `→ fix: set _dmarc TXT "v=DMARC1; p=${dmarc.policy}; pct=100${ruaTag}"`;
     }
     return null; // good — nothing to fix
   }
   // p=none, or malformed/missing p= tag — either way, quarantine is the safe next step
-  return `→ fix: set _dmarc TXT "v=DMARC1; p=quarantine; rua=mailto:${rua}"`;
+  return `→ fix: set _dmarc TXT "v=DMARC1; p=quarantine${ruaTag}"`;
 }
 
 export interface ExposedIdentifier {

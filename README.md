@@ -181,7 +181,7 @@ Peep runs 11 scanners across three phases, plus two derived scores (`seo`, `secu
 | `dns` | A, AAAA, MX, TXT, NS, CNAME, CAA records; Google/Bing/Facebook verification tokens; parsed SPF (`include:`, `ip4:`/`ip6:`, terminal `all`) and `_dmarc` (policy, `rua`/`ruf` mailboxes) with a spoofability verdict (`+ SPF: -all …` / `- DMARC: none — spoofed mail is still delivered`); subdomains without their own `_dmarc` fall back to the organizational domain's record (`dmarcOrg`) |
 | `http` | Status, headers, timing, full redirect chain (manual hop-by-hop, max 10), cookies, X-Robots-Tag |
 | `tls` | Certificate issuer, SAN list, protocol, cipher, expiry |
-| `whois` | Registrar, registrant org, creation/expiration dates (RDAP fallback for .dev, .app, etc.) |
+| `whois` | Registrar, registrant org, creation/expiration dates (RDAP fallback for .dev, .app, etc.; an RDAP 429 is retried once after `Retry-After`, capped at 5 s). Each WHOIS field is read from its own line — an empty field stays empty |
 | `html` | Title, meta/OG tags, Twitter card tags (`twitter:card`, `twitter:image`, etc.), JSON-LD structured data (`@type`, `name`, `sameAs` for cross-site correlation), canonical URL, structure hashes, inline script/style hashes, comments, form/booking endpoints (Formspree, Calendly, Typeform, Tally, etc.); `metaRobots` for noindex detection |
 | `analytics` | GA4, GTM, AdSense, Google Ads conversion, Umami (websiteId), Facebook Pixel, Clarity, Plausible, Cloudflare Analytics, Hotjar, Matomo, ExoClick, JuicyAds; TikTok / LinkedIn / Pinterest / Snap / X / Reddit pixels, Bing UET, Yandex Metrika; Segment, Mixpanel, Amplitude, PostHog, Sentry (org + DSN key), OneSignal; Stripe publishable key, PayPal client id, Shopify store, Klaviyo, Mailchimp account, Trustpilot; Intercom, Crisp, Tawk.to, HubSpot portal, Cookiebot, Disqus; Webflow site, Firebase project, Google API key, reCAPTCHA / hCaptcha / Turnstile site keys, Adobe Launch. 50+ DNS TXT verification tokens (Google, Facebook, Apple, Stripe, DocuSign, Atlassian, Notion, OpenAI, HubSpot, Zoho, Calendly, Shopify, …) land as `DNS:<vendor>`. With `--pages`, IDs found on subpages (checkout, contact, booking) are merged in — that's where Stripe keys and captcha site keys live |
 | `assets` | Favicon hash, CSS/JS file hashes (URL-based or content-based with `--hash-content`), font families/sources (including CSS `@font-face`), image count (`<img>` + inline `<svg>` + CSS `background-image`), OG/Twitter card images |
@@ -404,7 +404,15 @@ CAA records and prints a verdict per record:
   DKIM present + `p=none` adds the hint *safe to move to p=quarantine*.
   A null-sender domain (SPF is exactly `v=spf1 -all` and DMARC is `p=reject` for all mail)
   reports a DKIM miss as info, not a warning — it sends no mail, so no key is
-  expected.
+  expected. A host with no MX and no SPF sender (SPF absent, or exactly
+  `v=spf1 -all`) gets the same info rating: nothing indicates it sends mail.
+  Its missing SPF and DMARC stay findings.
+- **No-mail hosts** — the DNS block prints `MX: none` (a null MX reads
+  `MX: null MX (0 .) — accepts no mail`). When DMARC is missing on a host with
+  no MX and no SPF sender, `check --require-email-auth` suggests the
+  null-sender set instead of a mailbox: `_dmarc TXT "v=DMARC1; p=reject;"`,
+  `TXT "v=spf1 -all"`, `MX "0 ."`. A `rua=mailto:postmaster@<domain>` is only
+  suggested when the domain has an MX to receive it.
 
 Beyond posture, these records are **ownership signals** the correlation stage
 uses: the same `rua=` mailbox on two domains is the same mail administrator; an

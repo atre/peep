@@ -4,6 +4,7 @@ import { analyticsVendors } from '../scanners/analytics.js';
 import type {
   PeepConfig,
   ScanResult,
+  DnsResult,
   OutputFormat,
   RobotsResult,
   RobotsTxtSummary,
@@ -26,6 +27,7 @@ import {
   describeHttpStatus,
   isErrorStatus,
   emailAuthChecks,
+  mailExchanges,
   EXPLICIT_HTTP_TARGET_SKIP_REASON,
   IP_LITERAL_SKIP_REASON,
   hasNoRegistrableDomain,
@@ -65,6 +67,26 @@ export function pageHreflangLine(p: PageAudit): string | null {
 
 export function dnsCaaLine(caa: string[]): string {
   return caa.length ? `CAA: ${caa.join(', ')}` : 'CAA: none — any CA may issue certificates for this domain';
+}
+
+/** The DNS block's MX line: exchanges with priority, a null MX said as such, or `MX: none`. */
+export function dnsMxLine(mx: DnsResult['mx']): string {
+  if (mx.length === 0) return 'MX: none';
+  const real = mailExchanges(mx);
+  if (real.length === 0) return 'MX: null MX (0 .) — accepts no mail';
+  return `MX: ${real.map((m) => `${m.exchange} (${m.priority})`).join(', ')}`;
+}
+
+/** The WHOIS block's DNSSEC line. `warn` → printed yellow behind a ⚠. States
+ *  what the registry reports; both causes are named because WHOIS cannot tell
+ *  "off at the DNS host" from "on, but the DS record never reached the registry". */
+export function whoisDnssecLine(dnssec: string, nameservers: string[]): { text: string; warn: boolean } {
+  const provider = /unsigned/i.test(dnssec) ? oneClickDnssecProvider(nameservers) : null;
+  if (!provider) return { text: `DNSSEC: ${dnssec}`, warn: false };
+  return {
+    text: `DNSSEC: ${dnssec} at the registry — if DNSSEC is already on at ${provider}, the DS record has not reached the registry; if it is off, ${provider} enables it in one click`,
+    warn: true,
+  };
 }
 
 export function dnsSectionNote(domain: string): string | null {
@@ -316,10 +338,7 @@ function printScanResult(
     if (ipNote) console.log(`    ${c('dim', ipNote)}`);
     if (result.dns.a.length) console.log(`    A:  ${result.dns.a.join(', ')}`);
     if (result.dns.aaaa.length) console.log(`    AAAA: ${result.dns.aaaa.join(', ')}`);
-    if (result.dns.mx.length)
-      console.log(
-        `    MX: ${result.dns.mx.map((m) => `${m.exchange} (${m.priority})`).join(', ')}`,
-      );
+    if (result.dns.mx.length || !ipNote) console.log(`    ${dnsMxLine(result.dns.mx)}`);
     if (result.dns.ns.length) console.log(`    NS: ${result.dns.ns.join(', ')}`);
     if (result.dns.txt.length) console.log(`    TXT: ${result.dns.txt.join(', ')}`);
     if (result.dns.cname.length) console.log(`    CNAME: ${result.dns.cname.join(', ')}`);
@@ -398,17 +417,8 @@ function printScanResult(
     if (result.whois.registrantCountry)
       console.log(`    Country: ${result.whois.registrantCountry}`);
     if (result.whois.dnssec) {
-      const unsigned = /unsigned/i.test(result.whois.dnssec);
-      const provider = unsigned
-        ? oneClickDnssecProvider([...result.whois.nameservers, ...(result.dns?.ns ?? [])])
-        : null;
-      if (provider) {
-        console.log(
-          `    ${c('yellow', `⚠ DNSSEC: ${result.whois.dnssec} — ${provider} supports one-click DNSSEC; enabling it blocks DNS spoofing / cache poisoning`)}`,
-        );
-      } else {
-        console.log(`    DNSSEC: ${result.whois.dnssec}`);
-      }
+      const line = whoisDnssecLine(result.whois.dnssec, [...result.whois.nameservers, ...(result.dns?.ns ?? [])]);
+      console.log(line.warn ? `    ${c('yellow', `⚠ ${line.text}`)}` : `    ${line.text}`);
     }
   } else if (!skipWhois) {
     const line = whoisStatusLine(result, only);
