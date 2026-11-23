@@ -54,7 +54,7 @@ export async function cmdCorrelate(
   const { kept, aliases } = collapseRedirectAliases(results);
   for (const a of aliases) console.error(c('dim', `  ${a.from} → ${a.to} (same site, not correlated)`));
   const { findings, matrix } = computeCorrelation(kept, effectiveConfig.fleet.clusters, corrOpts);
-  const report = buildReport(kept, findings, matrix);
+  const report = buildReport(kept, findings, matrix, { assetsSkipped: flags['skip-assets'] === true });
 
   if (outFile) {
     // .json → JSON report; any other extension → the human-readable text report

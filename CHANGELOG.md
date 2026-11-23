@@ -19,6 +19,16 @@
 - A skipped correlation (fewer than two sites) no longer prints `No correlation findings. Fleet looks clean.` or a 1×1 similarity matrix; the summary says `Not evaluated — correlation skipped.`
 - `report --out <file>` with a non-JSON path now holds the Per-Site Summary above the correlation report, as stdout shows it.
 
+### Correlation and identifiers
+
+- A CSS/JS file the site serves itself is never reported as a shared hash when only its URL was hashed (`--skip-content-hash`, or a file that could not be fetched). `--skip-content-hash` used to turn the same path on two sites into `HIGH shared-js-hash` for files with different bytes. Such entries carry `hashOf: "url"` in `assets.cssHashes[]` / `assets.jsHashes[]` (additive; absent = content hash). The same off-site URL on both sites still counts as the same file.
+- New `shared-js-path` / `shared-css-path`: the same own path on both sites with different or unhashed content — low in a cluster, medium across clusters, discounted as a commodity signal. Equal content stays `shared-js-hash` / `shared-css-hash` and is not reported twice.
+- New `shared-header-policy`: at least two of three hand-set parts are identical — the `Permissions-Policy` value (5+ directives), the CSP directive skeleton (4+ directives; nonces, hashes, the site's own host and report collectors ignored) and the complete COOP/COEP/CORP trio. Low in a cluster, medium across clusters. One part alone, or a short common preset, is not reported. Fleets deployed from one header template will see a lower isolation score.
+- `correlate` / `report` with `--skip-assets` print `assets skipped (--skip-assets) — favicon, CSS/JS and font signals not compared` under the isolation score; the report JSON carries `assetsSkipped: true`.
+- `exposedIdentifiers[]` gains `kind: "profile"` (JSON-LD `sameAs` URLs, a `security.txt` `Contact:` URL) and `kind: "handle"` (`twitter:site`, `twitter:creator`). They add no correlation finding of their own: `sameAs` and `twitter:site` were already correlated.
+- The `Exposed identifiers` line prints each value once with its sources grouped (`email a@b.example (DNS DMARC rua, ruf)`), kinds in the order email, profile, handle.
+- Behaviour change: the new path and header findings count in the default mode too, so the isolation score of sites that share own asset paths or a header template drops, and `correlate` / `report` can move from exit 0 to 1 against an unchanged `correlationWarning` threshold.
+
 ## 0.6.1 — 2026-11-23
 
 Fixes from a pre-release re-check of 0.6.0 on loopback fixtures. JSON changes are additive: `robots.sitemapState`, `check.rollup[].fetchFailed`, and `check -j --only …` now carries `http` where it was null. No finding id was renamed; `scan` and `fleet` exit codes are unchanged; `check` now exits 1 in the cases its bullets below list. An IP-literal target no longer gets `email:` and `scan:<d>/whois` findings, and `seo:<d>/sitemap` can now appear for a named sitemap that does not exist.

@@ -72,17 +72,18 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
   const cssUrls = extractAll(html, /<link[^>]+href=['"]([^'"]+\.css[^'"]*)['"]/gi);
   const cssContents = await fetchCssContents(cssUrls, domain, config);
   const allCssContent = cssContents.map((c) => c.content).join('\n');
-  result.cssHashes = cssContents.map((c) => ({
-    url: c.url,
-    hash: config.hashContent && c.content ? shortHash(c.content) : shortHash(c.url),
-  }));
+  result.cssHashes = cssContents.map((c) => (
+    config.hashContent && c.content
+      ? { url: c.url, hash: shortHash(c.content) }
+      : { url: c.url, hash: shortHash(c.url), hashOf: 'url' as const }
+  ));
 
   // External JS files
   const jsUrls = extractAll(html, /<script[^>]+src=['"]([^'"]+\.js[^'"]*)['"]/gi);
   if (config.hashContent) {
     result.jsHashes = await hashFileContents(jsUrls, domain, config);
   } else {
-    result.jsHashes = jsUrls.map((url) => ({ url, hash: shortHash(url) }));
+    result.jsHashes = jsUrls.map((url) => ({ url, hash: shortHash(url), hashOf: 'url' as const }));
   }
 
   // Font families + sources: check both HTML and fetched CSS content
@@ -152,7 +153,7 @@ async function hashFileContents(
   urls: string[],
   domain: string,
   config: ScanningConfig,
-): Promise<Array<{ url: string; hash: string }>> {
+): Promise<Array<{ url: string; hash: string; hashOf?: 'url' }>> {
   return Promise.all(urls.map(async (href) => {
     const url = resolveUrl(domain, href, config.scheme);
     try {
@@ -161,9 +162,9 @@ async function hashFileContents(
         const text = await readCapped(resp, MAX_ASSET_BYTES);
         return { url: href, hash: shortHash(text) };
       }
-      return { url: href, hash: shortHash(href) };
+      return { url: href, hash: shortHash(href), hashOf: 'url' as const };
     } catch {
-      return { url: href, hash: shortHash(href) };
+      return { url: href, hash: shortHash(href), hashOf: 'url' as const };
     }
   }));
 }

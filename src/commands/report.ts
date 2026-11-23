@@ -67,7 +67,7 @@ export async function cmdReport(
   const { kept, aliases } = collapseRedirectAliases(results);
   for (const a of aliases) console.error(c('dim', `  ${a.from} → ${a.to} (same site, not correlated)`));
   const { findings, matrix } = computeCorrelation(kept, effectiveConfig.fleet.clusters);
-  const report = buildReport(kept, findings, matrix);
+  const report = buildReport(kept, findings, matrix, { assetsSkipped: skipAssets });
 
   // Per-site summary
   const summary = perSiteSummaryLines(results, aliases, config.fleet.clusters);

@@ -150,8 +150,10 @@ export interface AnalyticsResult {
 export interface AssetResult {
   faviconHash: string | null;
   faviconUrl: string | null;
-  cssHashes: Array<{ url: string; hash: string }>;
-  jsHashes: Array<{ url: string; hash: string }>;
+  /** `hashOf: 'url'` marks an entry whose `hash` is a hash of the URL, not of the
+   *  file content (content hashing off, or the fetch failed). Absent = content hash. */
+  cssHashes: Array<{ url: string; hash: string; hashOf?: 'url' }>;
+  jsHashes: Array<{ url: string; hash: string; hashOf?: 'url' }>;
   fontFamilies: string[];
   fontSources: string[];
   imageCount: number;
@@ -351,9 +353,11 @@ export interface ScanResult {
   errors: Array<{ scanner: string; error: string }>;
   /** Per-page audits, populated only when `--pages` is given explicit routes. */
   pageAudits?: PageAudit[];
-  /** Email addresses exposed anywhere (DMARC rua/ruf, CAA iodef, security.txt,
-   *  mailto:/body text), for the OPSEC line and cross-site correlation. */
-  exposedIdentifiers?: Array<{ kind: 'email'; value: string; source: string }>;
+  /** Identifiers exposed anywhere: `email` (DMARC rua/ruf, CAA iodef, security.txt,
+   *  mailto:/body text), `profile` (JSON-LD sameAs, security.txt Contact URL) and
+   *  `handle` (twitter:site / twitter:creator). For the OPSEC line; `email`
+   *  entries also feed cross-site correlation. */
+  exposedIdentifiers?: Array<{ kind: 'email' | 'profile' | 'handle'; value: string; source: string }>;
   /** Non-good security/SEO/email-auth checks in pulse's fleet-wide Finding
    *  shape — additive, for tools that fold peep in as site findings. */
   findings?: Finding[];
@@ -433,6 +437,8 @@ export interface CorrelationReport {
   findings: CorrelationFinding[];
   /** Why correlation was not evaluated (e.g. fewer than 2 domains); score is then meaningless. */
   skipped?: string;
+  /** True when the scan ran with `--skip-assets`: favicon, CSS/JS and font signals were not compared. Omitted otherwise. */
+  assetsSkipped?: boolean;
   score: number;
   matrix: Record<string, Record<string, number>>;
   summary: { critical: number; high: number; medium: number; low: number };

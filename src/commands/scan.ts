@@ -32,6 +32,7 @@ import {
   IP_LITERAL_SKIP_REASON,
   hasNoRegistrableDomain,
   realErrors,
+  formatExposedIdentifiers,
 } from '../utils.js';
 
 /** Text state of a well-known file: `present`, `absent` (the site answered
@@ -603,8 +604,7 @@ function printScanResult(
       );
     }
     if (result.exposedIdentifiers?.length) {
-      const list = result.exposedIdentifiers.map((i) => `${i.value} (${i.source})`).join(', ');
-      console.log(`    ${c('yellow', '◆')} Exposed identifiers: email ${list}`);
+      console.log(`    ${c('yellow', '◆')} Exposed identifiers: ${formatExposedIdentifiers(result.exposedIdentifiers)}`);
     }
   }
 

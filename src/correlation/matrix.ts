@@ -1,5 +1,6 @@
 import type { ScanResult, CorrelationFinding, Severity } from '../types.js';
 import { isAdultCluster } from '../utils.js';
+import { parseCspDirectives } from '../scanners/security.js';
 
 // WHOIS privacy placeholders — these appear on every privacy-protected domain
 // and must not be treated as a shared registrant signal
@@ -115,6 +116,91 @@ function reportEndpointKeys(endpoints: string[]): Set<string> {
 function isWhoisPrivacyPlaceholder(org: string): boolean {
   const lower = org.toLowerCase().trim();
   return WHOIS_PRIVACY_PLACEHOLDERS.some((p) => lower.includes(p));
+}
+
+type AssetEntry = { url: string; hash: string; hashOf?: 'url' };
+
+/** Pathname of an asset the scanned site serves itself (a relative href, or an
+ *  absolute URL on the site's own host); null for an off-site URL. Query and
+ *  fragment are dropped — cache-busters differ per deploy. */
+function sameSiteAssetPath(url: string, domain: string): string | null {
+  let u: URL;
+  try { u = new URL(url.startsWith('//') ? `https:${url}` : url, `https://${domain}/`); } catch { return null; }
+  const host = u.host.toLowerCase();
+  const d = domain.toLowerCase();
+  if (host !== d && !host.endsWith('.' + d) && !d.endsWith('.' + host)) return null;
+  return u.pathname;
+}
+
+/** A hash can be compared across sites when it is a content hash, or the hash of
+ *  an off-site URL (the same absolute URL is the same file). The hash of a
+ *  same-site URL only says that both sites use that path. */
+function isComparableHash(e: AssetEntry, domain: string): boolean {
+  return e.hashOf !== 'url' || sameSiteAssetPath(e.url, domain) === null;
+}
+
+/** Same-site paths present on both sites whose content is not known to be equal
+ *  (different content hash, or not hashed). Equal content is a shared-hash
+ *  finding already — one fact, one finding. */
+function sharedAssetPaths(aEntries: AssetEntry[], aDomain: string, bEntries: AssetEntry[], bDomain: string): string[] {
+  const index = (entries: AssetEntry[], domain: string) => {
+    const m = new Map<string, AssetEntry>();
+    for (const e of entries) {
+      const p = sameSiteAssetPath(e.url, domain);
+      if (p && !m.has(p)) m.set(p, e);
+    }
+    return m;
+  };
+  const aMap = index(aEntries, aDomain);
+  const bMap = index(bEntries, bDomain);
+  const out: string[] = [];
+  for (const [p, ea] of aMap) {
+    const eb = bMap.get(p);
+    if (!eb) continue;
+    const sameContent = ea.hashOf !== 'url' && eb.hashOf !== 'url' && ea.hash === eb.hash;
+    if (!sameContent) out.push(p);
+  }
+  return out.sort();
+}
+
+const MIN_PERMISSIONS_DIRECTIVES = 5;
+const MIN_CSP_DIRECTIVES = 4;
+
+/** The three hand-set policy headers of one site, each normalised so that
+ *  per-request and per-site noise (nonces, hashes, the site's own host, order,
+ *  spacing, case) does not hide the same template. A part that is absent or
+ *  below its minimum is left out — a short common preset is not a fingerprint. */
+function headerPolicyParts(headers: Record<string, string>, domain: string): Array<{ label: string; key: string }> {
+  const parts: Array<{ label: string; key: string }> = [];
+
+  const pp = [...new Set((headers['permissions-policy'] ?? '').toLowerCase().split(',').map((s) => s.replace(/\s+/g, '')).filter(Boolean))].sort();
+  if (pp.length >= MIN_PERMISSIONS_DIRECTIVES) {
+    parts.push({ label: `Permissions-Policy (${pp.length} directives)`, key: `pp:${pp.join(',')}` });
+  }
+
+  const directives = parseCspDirectives(headers['content-security-policy'] ?? '');
+  const names = Object.keys(directives).sort();
+  if (names.length >= MIN_CSP_DIRECTIVES) {
+    const d = domain.toLowerCase();
+    const skeleton = names.map((name) => {
+      if (name === 'report-uri' || name === 'report-to') return name; // the collector is per account — shared-report-endpoint covers it
+      const tokens = directives[name].map((t) => {
+        if (t.startsWith("'nonce-")) return "'nonce'";
+        if (/^'sha(256|384|512)-/.test(t)) return "'sha'";
+        const host = t.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split('/')[0];
+        return host === d || host.endsWith('.' + d) ? 'site' : t;
+      });
+      return [name, ...[...new Set(tokens)].sort()].join(' ');
+    }).join('; ');
+    parts.push({ label: `CSP skeleton (${names.length} directives)`, key: `csp:${skeleton}` });
+  }
+
+  const trio = ['cross-origin-opener-policy', 'cross-origin-embedder-policy', 'cross-origin-resource-policy']
+    .map((h) => (headers[h] ?? '').split(';')[0].trim().toLowerCase());
+  if (trio.every(Boolean)) {
+    parts.push({ label: `COOP/COEP/CORP (${trio.join(' / ')})`, key: `iso:${trio.join('|')}` });
+  }
+  return parts;
 }
 
 // Computes pairwise similarity between all scanned domains
@@ -496,8 +582,8 @@ export function computeCorrelation(
             sameClusterAssets ? `Expected for same-cluster/brand sites` : `Same favicon file = same operator`));
         }
         // Shared CSS content hashes
-        const aCss = new Set(a.assets.cssHashes.map((c) => c.hash));
-        const bCss = new Set(b.assets.cssHashes.map((c) => c.hash));
+        const aCss = new Set(a.assets.cssHashes.filter((e) => isComparableHash(e, a.domain)).map((c) => c.hash));
+        const bCss = new Set(b.assets.cssHashes.filter((e) => isComparableHash(e, b.domain)).map((c) => c.hash));
         const sharedCss = [...aCss].filter((h) => bCss.has(h));
         if (sharedCss.length > 0) {
           similarity += 6; // Often a shared CSS framework bundle — moderate signal
@@ -506,11 +592,19 @@ export function computeCorrelation(
             `${sharedCss.length} shared CSS file hash(es)${hashSuffix}`,
             sameClusterAssets ? `Expected for same-cluster sites` : `Identical CSS content across sites`));
         }
+        // Same-site CSS path on both sites, content different or not hashed
+        const sharedCssPaths = sharedAssetPaths(a.assets.cssHashes, a.domain, b.assets.cssHashes, b.domain);
+        if (sharedCssPaths.length > 0) {
+          similarity += 2; // Commodity: a path alone is a template hint
+          findings.push(finding('shared-css-path', sameClusterAssets ? 'low' : 'medium', pair,
+            `${sharedCssPaths.length} shared first-party CSS path(s): ${sharedCssPaths.slice(0, 3).join(', ')}`,
+            sameClusterAssets ? `Expected for same-cluster sites` : `Same stylesheet path on both sites, content differs or was not hashed — same template or build layout`));
+        }
         // Shared JS content hashes — split first-party vs third-party CDN scripts
         if (a.assets.jsHashes.length && b.assets.jsHashes.length) {
           const isThirdParty = (url: string) => KNOWN_CDN_PATTERNS.some((p) => p.test(url));
-          const aFirst = new Set(a.assets.jsHashes.filter((j) => !isThirdParty(j.url)).map((j) => j.hash));
-          const bFirst = new Set(b.assets.jsHashes.filter((j) => !isThirdParty(j.url)).map((j) => j.hash));
+          const aFirst = new Set(a.assets.jsHashes.filter((j) => !isThirdParty(j.url) && isComparableHash(j, a.domain)).map((j) => j.hash));
+          const bFirst = new Set(b.assets.jsHashes.filter((j) => !isThirdParty(j.url) && isComparableHash(j, b.domain)).map((j) => j.hash));
           const aThird = new Set(a.assets.jsHashes.filter((j) => isThirdParty(j.url)).map((j) => j.hash));
           const bThird = new Set(b.assets.jsHashes.filter((j) => isThirdParty(j.url)).map((j) => j.hash));
           const sharedFirst = [...aFirst].filter((h) => bFirst.has(h));
@@ -528,6 +622,14 @@ export function computeCorrelation(
             findings.push(finding('shared-js-hash-cdn', sameClusterAssets ? 'low' : 'medium', pair,
               `${sharedThird.length} shared third-party CDN JS hash(es)${hashSuffix}`,
               sameClusterAssets ? `Expected — common CDN scripts` : `Same CDN scripts loaded`));
+          }
+          // Same-site JS path on both sites, content different or not hashed
+          const sharedJsPaths = sharedAssetPaths(a.assets.jsHashes, a.domain, b.assets.jsHashes, b.domain);
+          if (sharedJsPaths.length > 0) {
+            similarity += 3; // Commodity: a path alone is a template hint
+            findings.push(finding('shared-js-path', sameClusterAssets ? 'low' : 'medium', pair,
+              `${sharedJsPaths.length} shared first-party JS path(s): ${sharedJsPaths.slice(0, 3).join(', ')}`,
+              sameClusterAssets ? `Expected for same-cluster sites` : `Same script path on both sites, content differs or was not hashed — same template or build layout`));
           }
         }
         // Shared font sources — compare by filename (last path segment) to catch
@@ -643,6 +745,17 @@ export function computeCorrelation(
           findings.push(finding('shared-cookies', 'low', pair,
             `Shared cookie names: ${sharedCookies.join(', ')}`,
             `Same cookie names suggest same framework`));
+        }
+        // Shared security-header policy — at least two of the three hand-set
+        // parts identical; one common preset alone is not a fingerprint.
+        const bPartKeys = new Set(headerPolicyParts(b.http.headers ?? {}, b.domain).map((p) => p.key));
+        const sharedParts = headerPolicyParts(a.http.headers ?? {}, a.domain).filter((p) => bPartKeys.has(p.key));
+        if (sharedParts.length >= 2) {
+          const sameClusterHeaders = sameCluster(a.domain, b.domain);
+          similarity += 4 * sharedParts.length;
+          findings.push(finding('shared-header-policy', sameClusterHeaders ? 'low' : 'medium', pair,
+            `Same security-header policy: ${sharedParts.map((p) => p.label).join(', ')}`,
+            sameClusterHeaders ? `Expected for same-cluster sites` : `Identical hand-set header values on both sites — same header template or deploy config`));
         }
       }
 

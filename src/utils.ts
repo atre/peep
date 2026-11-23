@@ -399,7 +399,7 @@ export function dmarcFixSuggestion(domain: string, r: ScanResult): string | null
   if (r.dns === undefined || r.dns === null) return null; // dns scanner didn't run
 
   const identifiers = collectExposedIdentifiers(r);
-  const bySource = (source: string) => identifiers.find((i) => i.source === source)?.value;
+  const bySource = (source: string) => identifiers.find((i) => i.kind === 'email' && i.source === source)?.value;
   // A guessed postmaster@<domain> is offered only when the domain has a mail exchange to receive it.
   const rua = bySource('DNS DMARC rua') ?? bySource('security.txt Contact') ?? bySource('DNS CAA iodef') ?? bySource('HTML mailto')
     ?? (mailExchanges(r.dns.mx).length > 0 ? `postmaster@${domain}` : null);
@@ -422,27 +422,29 @@ export function dmarcFixSuggestion(domain: string, r: ScanResult): string | null
 }
 
 export interface ExposedIdentifier {
-  kind: 'email';
+  kind: 'email' | 'profile' | 'handle';
   value: string;
   source: string;
 }
 
 /**
- * Every email address a scan surfaced, with where it came from — DMARC
+ * Every identifier a scan surfaced, with where it came from. `email`: DMARC
  * rua/ruf, CAA iodef, security.txt Contact, and mailto:/body-text on the page
- * itself. Feeds the scan output's "Exposed identifiers" line and, fleet-wide,
- * shared-contact-email correlation.
+ * itself. `profile`: JSON-LD sameAs URLs and a security.txt Contact URL.
+ * `handle`: twitter:site / twitter:creator. Feeds the scan output's "Exposed
+ * identifiers" line; only `email` entries feed shared-contact-email
+ * correlation (sameAs and twitter:site are correlated from the html result).
  */
 export function collectExposedIdentifiers(r: ScanResult): ExposedIdentifier[] {
   const out: ExposedIdentifier[] = [];
   const seen = new Set<string>();
-  const add = (value: string, source: string) => {
-    const v = value.toLowerCase();
-    const key = `${v}|${source}`;
+  const push = (kind: ExposedIdentifier['kind'], value: string, source: string) => {
+    const key = `${kind}|${value}|${source}`;
     if (seen.has(key)) return;
     seen.add(key);
-    out.push({ kind: 'email', value: v, source });
+    out.push({ kind, value, source });
   };
+  const add = (value: string, source: string) => push('email', value.toLowerCase(), source);
 
   const dmarc = r.dns?.dmarc;
   for (const addr of dmarc?.rua ?? []) add(addr, 'DNS DMARC rua');
@@ -460,7 +462,54 @@ export function collectExposedIdentifiers(r: ScanResult): ExposedIdentifier[] {
 
   for (const email of r.html?.emails ?? []) add(email, 'HTML mailto');
 
+  // Profile URLs — case kept, URL paths are case-sensitive
+  for (const item of r.html?.jsonLd ?? []) {
+    for (const url of item.sameAs ?? []) {
+      if (/^https?:\/\//i.test(url)) push('profile', url.trim(), 'JSON-LD sameAs');
+    }
+  }
+  for (const contact of r.robots?.securityTxtSummary?.contacts ?? []) {
+    if (/^https?:\/\//i.test(contact)) push('profile', contact.trim(), 'security.txt Contact');
+  }
+
+  // Social handles from twitter cards
+  for (const key of ['twitter:site', 'twitter:creator']) {
+    const raw = r.html?.twitterCards?.[key]?.trim();
+    if (raw) push('handle', (raw.startsWith('@') ? raw : `@${raw}`).toLowerCase(), key);
+  }
+
   return out;
+}
+
+/** `DNS DMARC rua` + `DNS DMARC ruf` → `DNS DMARC rua, ruf`; sources whose leading words differ are listed in full. */
+function groupSources(sources: string[]): string {
+  const split = sources.map((s) => {
+    const i = s.lastIndexOf(' ');
+    return i < 0 ? { prefix: '', last: s } : { prefix: s.slice(0, i), last: s.slice(i + 1) };
+  });
+  const prefix = split[0]?.prefix ?? '';
+  if (sources.length > 1 && prefix && split.every((p) => p.prefix === prefix)) {
+    return `${prefix} ${split.map((p) => p.last).join(', ')}`;
+  }
+  return sources.join(', ');
+}
+
+/** The text after "Exposed identifiers: " — each value once with its sources grouped; kinds in the order email, profile, handle. */
+export function formatExposedIdentifiers(ids: ExposedIdentifier[]): string {
+  const groups: string[] = [];
+  for (const kind of ['email', 'profile', 'handle']) {
+    const byValue = new Map<string, string[]>();
+    for (const i of ids) {
+      if (i.kind !== kind) continue;
+      const sources = byValue.get(i.value) ?? [];
+      if (!sources.includes(i.source)) sources.push(i.source);
+      byValue.set(i.value, sources);
+    }
+    if (byValue.size > 0) {
+      groups.push(`${kind} ${[...byValue].map(([value, sources]) => `${value} (${groupSources(sources)})`).join(', ')}`);
+    }
+  }
+  return groups.join('; ');
 }
 
 /**

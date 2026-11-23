@@ -144,9 +144,9 @@ peep check example.com --cluster clean
 | `--config <path>` | `-c` | Custom `.peeprc` config path |
 | `--only <scanners>` | | Comma-separated list of scanners to run (also accepts derived `seo`). Works on `scan`, `fleet` and `check`; an explicit `whois` here overrides `scanning.whoisEnabled: false`. Under a partial run the SEO headline is marked `partial — n/12 checks evaluated` |
 | `--skip-whois` | | Skip WHOIS lookups |
-| `--skip-assets` | | Skip asset fetching (favicon/CSS/JS downloads) |
+| `--skip-assets` | | Skip asset fetching (favicon/CSS/JS downloads). `correlate` / `report` then print `assets skipped (--skip-assets)` under the isolation score (JSON: `assetsSkipped: true`) |
 | `--hash-content` | | Fetch and hash CSS/JS file content (deeper template fingerprinting; on by default) |
-| `--skip-content-hash` | | Skip CSS/JS content hashing — fingerprint by URL only (overrides the default) |
+| `--skip-content-hash` | | Skip CSS/JS content hashing — fingerprint by URL only (overrides the default). Correlation then compares the site's own CSS/JS by path (`shared-js-path` / `shared-css-path`), never as a shared hash |
 | `--pages <n\|routes>` | | Number: fetch top N sitemap pages, following one level of sitemap index (catches form/booking endpoints on subpages). Routes: comma-separated paths (e.g. `/de,/fr`) get a per-page SEO/hreflang audit (score plus the failing checks under each route, also in JSON as `pageAudits[].seoIssues`) — for i18n routes a homepage scan can't reach. Works on `scan`, `report` and `check` (where each route becomes a gate). `all`: every HTML page the sitemap lists (index followed one level), audited like explicit routes, capped at 100 — no sitemap → root only plus a `pages` entry in `errors[]` |
 | `--pages-limit <n>` | | Raise the `--pages all` cap (default 100) |
 
@@ -184,7 +184,7 @@ Peep runs 11 scanners across three phases, plus two derived scores (`seo`, `secu
 | `whois` | Registrar, registrant org, creation/expiration dates (RDAP fallback for .dev, .app, etc.; an RDAP 429 is retried once after `Retry-After`, capped at 5 s). Each WHOIS field is read from its own line — an empty field stays empty |
 | `html` | Title, meta/OG tags, Twitter card tags (`twitter:card`, `twitter:image`, etc.), JSON-LD structured data (`@type`, `name`, `sameAs` for cross-site correlation), canonical URL, structure hashes, inline script/style hashes, comments, form/booking endpoints (Formspree, Calendly, Typeform, Tally, etc.); `metaRobots` for noindex detection |
 | `analytics` | GA4, GTM, AdSense, Google Ads conversion, Umami (websiteId), Facebook Pixel, Clarity, Plausible, Cloudflare Analytics, Hotjar, Matomo, ExoClick, JuicyAds; TikTok / LinkedIn / Pinterest / Snap / X / Reddit pixels, Bing UET, Yandex Metrika; Segment, Mixpanel, Amplitude, PostHog, Sentry (org + DSN key), OneSignal; Stripe publishable key, PayPal client id, Shopify store, Klaviyo, Mailchimp account, Trustpilot; Intercom, Crisp, Tawk.to, HubSpot portal, Cookiebot, Disqus; Webflow site, Firebase project, Google API key, reCAPTCHA / hCaptcha / Turnstile site keys, Adobe Launch. 50+ DNS TXT verification tokens (Google, Facebook, Apple, Stripe, DocuSign, Atlassian, Notion, OpenAI, HubSpot, Zoho, Calendly, Shopify, …) land as `DNS:<vendor>`. With `--pages`, IDs found on subpages (checkout, contact, booking) are merged in — that's where Stripe keys and captcha site keys live |
-| `assets` | Favicon hash, CSS/JS file hashes (URL-based or content-based with `--hash-content`), font families/sources (including CSS `@font-face`), image count (`<img>` + inline `<svg>` + CSS `background-image`), OG/Twitter card images |
+| `assets` | Favicon hash, CSS/JS file hashes (content-based by default; an entry hashed by URL — `--skip-content-hash`, or a file that could not be fetched — carries `hashOf: "url"`), font families/sources (including CSS `@font-face`), image count (`<img>` + inline `<svg>` + CSS `background-image`), OG/Twitter card images |
 | `robots` | `robots.txt` (blocked agents, `Disallow /`, disallow paths) + affiliate redirect path detection (`/go/`, `/out/`, `/aff/`, etc.); `ads.txt` pub-id parsing; `security.txt` (contacts, `Expires` with RFC 9116 <1y check, PGP signature); `humans.txt`; sitemap URLs |
 | `content` | Adult keyword scoring (configurable threshold), meta rating, RTA label, affiliate network detection (adult + clean), ad network detection |
 | `security` | Security headers score (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, COOP, COEP, CORP, security.txt, server version disclosure). Informational checks: CORS `Access-Control-Allow-Origin: *` wildcard, HTML comments OPSEC warning (framework markers such as React/Next `<!--$-->` hydration boundaries are ignored), CSP script allowlist cross-reference (scripts loaded from origins not in `script-src`). Also extracts form/booking providers declared in CSP (`calendly.com`, `formspree.io`, …) and violation-report collectors (CSP `report-uri`, `Report-To`, `Reporting-Endpoints` — e.g. `<account>.report-uri.com`, Sentry ingest) for fleet correlation |
@@ -287,8 +287,8 @@ The `correlate` and `report` commands compute a pairwise similarity matrix acros
 |---|---|
 | **critical** | Shared GA4/AdSense/GTM/Umami ID, shared Facebook pixel, shared Plausible `data-domain`, shared account-level vendor key (Stripe, PayPal, Google Ads, Mailchimp, Shopify store, Sentry DSN, TikTok/LinkedIn/Pinterest/Snap/X/Reddit pixel, Bing UET, Yandex, Hotjar, Segment, Mixpanel, Amplitude, PostHog, Klaviyo), TLS SAN covering both domains, adult content on clean site, shared Google/Bing/Facebook DNS verification tokens, SPF `include:`/`redirect=` naming another fleet domain, DMARC/CAA reports sent to a mailbox on another fleet domain, shared CAA `accounturi=` |
 | **high** | Shared favicon hash, same IP (cross-cluster), shared registrant org, identical ads.txt, shared ads.txt pub-ids across clusters, shared JSON-LD `sameAs` URLs, shared JS content hashes (cross-cluster), shared form/booking endpoints (Formspree, Calendly, etc.), shared Clarity project, shared self-hosted Plausible/Umami instance, shared workspace-level vendor key (Intercom, Crisp, Tawk, HubSpot, reCAPTCHA/hCaptcha/Turnstile site key, Google API key, Firebase, Webflow, Cookiebot, OneSignal, …), same DMARC `rua`/`ruf` or CAA `iodef` mailbox on 2+ sites, shared SPF sender IP (cross-cluster), shared CSP/NEL report collector (`<account>.report-uri.com`, Sentry ingest, identical endpoint) |
-| **medium** | Shared MX records (cross-cluster), registration dates within 7 days, shared meta generator (cross-cluster), shared affiliate redirect paths across clusters, shared CSS content hashes (cross-cluster), shared `twitter:site` handle, shared form/booking provider declared in CSP (Calendly/Formspree, fleet-wide or pairwise), shared non-commodity SPF `include:` (cross-cluster) |
-| **low** | Shared nameservers, shared robots.txt hash, shared font sources, shared sitemap URL patterns, shared IP (same cluster), shared MX/head structure/generator/CSS/JS/SPF (same cluster — downgraded) |
+| **medium** | Shared MX records (cross-cluster), registration dates within 7 days, shared meta generator (cross-cluster), shared affiliate redirect paths across clusters, shared CSS content hashes (cross-cluster), shared `twitter:site` handle, shared form/booking provider declared in CSP (Calendly/Formspree, fleet-wide or pairwise), shared non-commodity SPF `include:` (cross-cluster), the site's own CSS/JS at the same path with different or unhashed content (`shared-css-path` / `shared-js-path`, cross-cluster), same security-header policy (`shared-header-policy`, cross-cluster) |
+| **low** | Shared nameservers, shared robots.txt hash, shared font sources, shared sitemap URL patterns, shared IP (same cluster), shared MX/head structure/generator/CSS/JS/SPF (same cluster — downgraded), same own CSS/JS path or security-header policy (same cluster) |
 
 **Same-cluster scoring**: Infrastructure findings (MX, head/body structure, generator, inline scripts, CSS, favicon) between domains in the same cluster are automatically downgraded in severity, since sharing is expected within a cluster. Cross-cluster sharing of the same signals remains at full severity.
 
@@ -297,6 +297,10 @@ The `correlate` and `report` commands compute a pairwise similarity matrix acros
 **Coverage caveat**: sites whose fetch failed or that returned an error status contribute only DNS/TLS/WHOIS signals — none of their HTML, analytics or asset fingerprints were observed. The report lists them under `Coverage: n/N sites reachable` (JSON: `unreachable[]`) and the "looks good" verdict is annotated, so 7 dead sites out of 10 can't masquerade as a well-isolated fleet.
 
 **Redirect aliases**: a scanned host whose final URL lands on another scanned host (`www.example.com` → `example.com`) is the same site, not a second one. `correlate` and `report` leave it out of the pairwise matrix. `fleet` counts it once in its rollups: the spoofable, NOINDEX and error-status lists, `same check fails on N/M domains` (M counts sites), and `check.rollup[]` / `findings[]` of `fleet -j`. `classify` and the Per-Site Summary of `report` print one `→ <target> (same site)` line for it. Nothing is hidden: a failure or finding that only the alias has stays listed under the alias's own name, a clean-cluster violation on an alias is always printed, and the per-host data (`results[]`, `check.results[]`, every `classify -j` row) stays complete. When folding leaves fewer than two sites, correlation is skipped: the report says `Not evaluated — correlation skipped.` and prints no verdict and no matrix.
+
+**Security-header policy**: `shared-header-policy` fires when at least two of three hand-set parts are identical on both sites — the `Permissions-Policy` value (5+ directives; case, spacing and order ignored), the CSP directive skeleton (4+ directives; nonces, hashes, the site's own host and report collectors ignored) and the complete COOP/COEP/CORP trio. One matching part, or a short common preset, is not reported.
+
+**Asset paths**: a CSS/JS file the site serves itself is compared by content hash. When the content differs or was not hashed (`--skip-content-hash`, a failed fetch), the same path on both sites is `shared-css-path` / `shared-js-path` — a discounted commodity signal, never a shared hash. The same off-site URL on both sites still counts as the same file.
 
 The **isolation score** (0-100, higher = better) uses a normalized penalty formula:
 
@@ -506,8 +510,14 @@ One real record (`peep scan example.com --json | jq '.findings[] | select(.id | 
 
 - `whois.expiresIn` — days until the registration expires (negative = expired,
   `null` when unknown), present whenever the whois scanner ran.
-- `exposedIdentifiers[]` — e-mail addresses seen in DMARC `rua`/`ruf`, CAA
-  `iodef`, `security.txt` and the page itself, with their source.
+- `exposedIdentifiers[]` — `{ kind, value, source }`. `email`: DMARC `rua`/`ruf`,
+  CAA `iodef`, `security.txt` and the page itself. After 0.6.1 also `profile`
+  (JSON-LD `sameAs` URLs, a `security.txt` `Contact:` URL) and `handle`
+  (`twitter:site`, `twitter:creator`).
+- `assets.cssHashes[]` / `assets.jsHashes[]` — after 0.6.1 an entry whose `hash`
+  is a hash of the URL, not of the content, carries `hashOf: "url"` (absent =
+  content hash). The `correlate` / `report` JSON carries `assetsSkipped: true`
+  when the run used `--skip-assets`.
 
 Volatile fields (`timestamp`, `duration`, `http.timing`, TLS expiry, per-build
 asset hashes) are never compared by `peep diff`; its footer says how many

@@ -48,7 +48,7 @@ peep diff audit-jan.json audit-feb.json   # what changed (prints "compared N fie
 
 ## Interpreting correlation hits
 
-Highest-risk linkage signals, roughly in order: shared GA4/GTM/AdSense/third-party vendor keys (Stripe, PayPal, Sentry, Meta/TikTok/LinkedIn pixels, 40+ more) → identical favicon/asset hashes → TLS SAN overlap → WHOIS registrant match → shared DMARC/CAA report mailbox or an SPF `include:` naming another fleet domain → shared HTML structure hashes → same hosting/NEL/tech-stack patterns. Analytics IDs and favicons are the classic mistakes — check those first when a correlation is flagged.
+Highest-risk linkage signals, roughly in order: shared GA4/GTM/AdSense/third-party vendor keys (Stripe, PayPal, Sentry, Meta/TikTok/LinkedIn pixels, 40+ more) → identical favicon/asset hashes → TLS SAN overlap → WHOIS registrant match → shared DMARC/CAA report mailbox or an SPF `include:` naming another fleet domain → shared HTML structure hashes → same security-header policy or own CSS/JS paths → same hosting/NEL/tech-stack patterns. Analytics IDs and favicons are the classic mistakes — check those first when a correlation is flagged.
 
 ## JSON contract
 

@@ -5,6 +5,7 @@ export function buildReport(
   results: ScanResult[],
   findings: CorrelationFinding[],
   matrix: Record<string, Record<string, number>>,
+  opts: { assetsSkipped?: boolean } = {},
 ): CorrelationReport {
   const summary = { critical: 0, high: 0, medium: 0, low: 0 };
   for (const f of findings) {
@@ -23,6 +24,7 @@ export function buildReport(
     matrix,
     summary,
     ...(results.length < 2 ? { skipped: 'single domain — correlation skipped (need ≥ 2 domains)' } : {}),
+    ...(opts.assetsSkipped ? { assetsSkipped: true } : {}),
   };
 }
 
@@ -76,6 +78,8 @@ const COMMODITY_TYPES = new Set([
   'shared-head-structure',
   'shared-css-hash',
   'shared-js-hash-cdn',
+  'shared-css-path',
+  'shared-js-path',
   'shared-sitemap-structure',
   'shared-sitemap-hash',
   'shared-ip-same-cluster',
@@ -115,6 +119,9 @@ const COMMODITY_COLLAPSE_TYPES = new Set([
   'shared-sitemap-structure',
   'shared-sitemap-hash',
   'shared-js-hash-cdn',
+  'shared-css-path',
+  'shared-js-path',
+  'shared-header-policy',
   'shared-robots',
   'shared-cookies',
   'shared-ip-same-cluster',
@@ -189,6 +196,7 @@ export function formatReportText(report: CorrelationReport): string {
   lines.push(`Scan time: ${report.timestamp}`);
   lines.push(`Domains: ${report.domains.length}`);
   lines.push(report.skipped ? `Isolation score: n/a — ${report.skipped}` : `Isolation score: ${report.score}/100`);
+  if (report.assetsSkipped) lines.push('  assets skipped (--skip-assets) — favicon, CSS/JS and font signals not compared');
   const unreachable = report.unreachable ?? [];
   if (unreachable.length > 0) {
     // Without this, a fleet where 7 of 10 sites are down reads "93/100 — looks
