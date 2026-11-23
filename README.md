@@ -116,7 +116,7 @@ peep report --out audit.json
 # Compare two audit snapshots
 peep diff audit-jan.json audit-feb.json
 
-# Deploy-gate check (exit 0 = ready, exit 1 = blocked)
+# Deploy-gate check (exit 0 = ready, exit 1 = blocked, exit 64 = the command itself is wrong)
 peep check example.com --cluster clean
 ```
 
@@ -141,7 +141,7 @@ peep check example.com --cluster clean
 | `--format <text\|json>` | `-f` | Output format (default: `text`) |
 | | `-j` | Shorthand for `--format json` |
 | `--out <file>` | `-o` | Write output to file. `scan`/`classify` always write JSON; `correlate`/`report` write JSON for a `.json` path, otherwise the text report (for `report`: the Per-Site Summary, then the correlation report) |
-| `--config <path>` | `-c` | Custom `.peeprc` config path |
+| `--config <path>` | `-c` | Custom `.peeprc` config path. A path that does not exist or does not parse is a usage error (exit 64) — the run never falls back to the defaults |
 | `--only <scanners>` | | Comma-separated list of scanners to run (also accepts derived `seo`). Works on `scan`, `fleet` and `check`; an explicit `whois` here overrides `scanning.whoisEnabled: false`. Under a partial run the SEO headline is marked `partial — n/12 checks evaluated` |
 | `--skip-whois` | | Skip WHOIS lookups |
 | `--skip-assets` | | Skip asset fetching (favicon/CSS/JS downloads). `correlate` / `report` then print `assets skipped (--skip-assets)` under the isolation score (JSON: `assetsSkipped: true`) |
@@ -151,13 +151,13 @@ peep check example.com --cluster clean
 | `--pages-limit <n>` | | Raise the `--pages all` cap (default 100) |
 
 > **`--pages` is per invocation.** `report`, `correlate` and `fleet` without `--pages` correlate homepage markup only — an identifier that lives on a subpage (a form or booking id on `/contact`) is never compared across domains, even if an earlier `scan --pages` saw it. Pass it to them too: `peep report --pages 5`.
-| | `-v` | Verbose output — `check`: one line per security check below *good*; `fleet`: per-domain gate failures; `correlate`/`report`: hash values in findings |
+| | `-v` | Verbose output — `check`: one line per security check below *good* that costs points (informational rows such as the CORS default are left out); `fleet`: per-domain gate failures; `correlate`/`report`: hash values in findings |
 | | `-q` | Quiet output (suppress per-domain lines, show summary only) |
 | `--brief` | | Red-only output for gates/hooks: ≤ 10 lines per domain — missing/bad checks, HTTP errors, NOINDEX, scan errors; no good/warning lines. Implies `-q`. Works on `scan`, `check`, `fleet` |
 | `--lang <xx>` | | Send `Accept-Language: <xx>` on every fetch (incl. `--pages`). Default sends **no** `Accept-Language` at all (matches Googlebot) — a hardcoded `en-US` would audit a DE-default store's EN variant. The header actually sent is printed under `HTTP` |
-| `--fleet <path>` | | Read `domains` / `pages` from a `fleet.yaml` (default `./fleet.yaml` if present) — schema shared with looksy/texter/trusty: `domains: [...]`, `pages: [...]`, `locales: [...]`, `viewports: [...]`; peep uses only `domains` + `pages`. An explicit `.peeprc` domains list and an explicit `--pages` always win |
+| `--fleet <path>` | | Read `domains` / `pages` from a `fleet.yaml` (default `./fleet.yaml` if present) — schema shared with looksy/texter/trusty: `domains: [...]`, `pages: [...]`, `locales: [...]`, `viewports: [...]`; peep uses only `domains` + `pages`. An explicit `.peeprc` domains list and an explicit `--pages` always win. When `pages` come from the file, a `Note: pages from <path> (N routes)` line on stderr says so; `scan` under an `--only` list that names neither `html` nor `seo` does not audit them |
 | `--cluster <name>` | | Cluster context for `check` command (`clean` or `adult`) |
-| `--min-score <n>` | | Minimum security score for `check` command (default: 50) |
+| `--min-score <n>` | | Minimum security score for `check` command (default: 50). A value outside 0–100 is a usage error; the same holds for `--min-seo` |
 | `--require-security-txt` | | Fail `check` if `security.txt` is absent or its fetch failed |
 | `--require-email-auth` | | Fail `check` unless SPF is published with a `-all`/`~all` terminal and DMARC with `p=quarantine\|reject` — a transactional-mail domain without them is spoofable and lands in spam |
 | `--min-seo <n>` | | `check`/`fleet`. Fail if the SEO score of the root page or any `--pages` route is below `n` |
@@ -358,7 +358,7 @@ Exit 0 only if **all** of:
 - Every `--pages` route answers 2xx and is not noindex (unless declared pre-launch) (`--pages all` gates every sitemap page)
 - No scanner failed outright (any scanner, not only DNS/HTTP/TLS; deliberate skips such as an explicit `http://` target's TLS/WHOIS are not failures)
 
-Exit 1 with a clear explanation of what failed.
+Exit 1 with a clear explanation of what failed. A mistake in the command itself — an unknown `--require-seo` name, a malformed flag value, a missing `--config` file — exits 64 instead, so CI can tell a typo from a failing site.
 
 ### Pre-launch noindex
 
@@ -550,7 +550,7 @@ plus the identifier rules in `.gitleaks.toml`, run by `snuff`.
 
 Create a `.peeprc` file (JSON). Searched in order:
 
-1. Path given via `--config`
+1. Path given via `--config` (must exist and parse — otherwise exit 64)
 2. `./.peeprc`
 3. `./.peeprc.json`
 4. `~/.peeprc`
@@ -603,17 +603,18 @@ Create a `.peeprc` file (JSON). Searched in order:
 | 0 | All clear |
 | 1 | Warnings — isolation score below `correlationWarning` threshold, or `check` failed |
 | 2 | Critical — shared tracking IDs, cross-cluster violations, adult content on clean sites |
+| 64 | Usage error — invalid flag value, unknown check name, missing argument, `--config` file missing or unparsable. The command did not run |
 
 Per command — only `check` is a deploy gate:
 
 | Command | Exit code |
 |---|---|
-| `check` | 0 = every gate passed, 1 = a gate failed (a scanner that failed outright is a failure) |
-| `scan`, `scan -j` | 0 even when a scanner failed outright or findings exist; 2 only for adult content on a clean cluster |
-| `fleet`, `fleet -j` | 0 even when deploy gates fail or scanners fail (the failures are in the output and in `check`/`findings`); 1 only when no domains are given |
-| `correlate`, `report` | 1 / 2 by isolation score and critical findings, as above |
-| `classify` | 2 for adult content on a clean cluster (text and `-j`); 1 with no domains; else 0 |
-| `diff` | 0; 1 only on unreadable input |
+| `check` | 0 = every gate passed, 1 = a gate failed (a scanner that failed outright is a failure), 64 = usage error (no domain, unknown `--require-seo` name, malformed `--expect-hreflang`, `--min-score` / `--min-seo` outside 0–100) |
+| `scan`, `scan -j` | 0 even when a scanner failed outright or findings exist; 2 only for adult content on a clean cluster; 64 with no domain |
+| `fleet`, `fleet -j` | 0 even when deploy gates fail or scanners fail (the failures are in the output and in `check`/`findings`); 64 when no domains are given or a gate flag is invalid |
+| `correlate`, `report` | 1 / 2 by isolation score and critical findings, as above; 64 with no domains, and for `report -j` (no JSON on stdout — use `report --out <file>.json`, `correlate -j` or `fleet -j`) |
+| `classify` | 2 for adult content on a clean cluster (text and `-j`); 64 with no domains; else 0 |
+| `diff` | 0; 1 on unreadable input; 64 when a file argument is missing |
 
 Gate each domain with `peep check`; read `fleet`'s `check` block and `findings[]` for the rollup.
 

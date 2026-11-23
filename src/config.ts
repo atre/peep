@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import type { PeepConfig } from './types.js';
 import { normalizeDomain, allExplicitHttp } from './utils.js';
 import type { FleetFile } from './fleet-config.js';
+import { UsageError } from './cli.js';
 
 const DEFAULTS: PeepConfig = {
   fleet: {
@@ -60,6 +61,21 @@ export function loadConfig(customPath?: string, fleetFile?: FleetFile | null): P
     ? { ...DEFAULTS, fleet: { ...DEFAULTS.fleet, domains: fleetFile.domains } }
     : DEFAULTS;
   return postProcess(config);
+}
+
+/**
+ * An explicit `--config` must exist and parse. Falling back to DEFAULTS would
+ * silently drop a gate's clusters and thresholds. `loadConfig` itself stays
+ * lenient: the implicit search paths (./.peeprc, ~/.peeprc) are optional.
+ */
+export function requireConfigFile(path: string | boolean): void {
+  if (typeof path !== 'string' || path === '') throw new UsageError('--config needs a path');
+  if (!existsSync(path)) throw new UsageError(`--config: no such file: ${path}`);
+  try {
+    JSON.parse(readFileSync(path, 'utf-8'));
+  } catch (e) {
+    throw new UsageError(`--config: cannot parse ${path}: ${(e as Error).message}`);
+  }
 }
 
 // Keys that must never leak into merged config (prototype pollution prevention)

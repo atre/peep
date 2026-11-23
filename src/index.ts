@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
-import { parseArgs, printHelp, printVersion, commandHelp } from './cli.js';
-import { loadConfig } from './config.js';
-import { loadFleetFile } from './fleet-config.js';
+import { parseArgs, printHelp, printVersion, commandHelp, validateCommandFlags, exitCodeFor, EXIT_USAGE } from './cli.js';
+import { loadConfig, requireConfigFile } from './config.js';
+import { loadFleetFile, adoptFleetPages } from './fleet-config.js';
 import { cmdScan } from './commands/scan.js';
 import { cmdFleet } from './commands/fleet.js';
 import { cmdCorrelate } from './commands/correlate.js';
@@ -15,14 +15,17 @@ import { installDnsOverride } from './resolver.js';
 
 async function main(): Promise<void> {
   const { command, domains, flags } = parseArgs(process.argv);
+  validateCommandFlags(command, flags);
+  if (flags.config !== undefined) requireConfigFile(flags.config);
   const fleetFile = loadFleetFile(flags.fleet ? String(flags.fleet) : undefined);
   const config = loadConfig(flags.config ? String(flags.config) : undefined, fleetFile);
 
-  // fleet.yaml `pages` becomes the default --pages routes for scan/check/report
-  // when the user didn't pass --pages explicitly — --pages always wins.
-  if (!flags.pages && fleetFile?.pages.length) {
-    flags.pages = fleetFile.pages.join(',');
-  }
+  // fleet.yaml `pages` becomes the default --pages routes for the commands that
+  // read --pages, and the run says so on stderr — --pages always wins. `scan`
+  // under an --only list without html/seo leaves them out (see adoptFleetPages).
+  const fleetPages = adoptFleetPages(command, flags, fleetFile, typeof flags.fleet === 'string' ? flags.fleet : './fleet.yaml');
+  if (fleetPages.pages) flags.pages = fleetPages.pages;
+  if (fleetPages.note) console.error(fleetPages.note);
 
   // Normalize all user-supplied domain inputs
   const normalizedDomains = domains.map(normalizeDomain);
@@ -87,7 +90,7 @@ async function main(): Promise<void> {
     case 'scan':
       if (normalizedDomains.length === 0) {
         console.error('Usage: peep scan <domain> [domain...]\n');
-        process.exit(1);
+        process.exit(EXIT_USAGE);
       }
       await cmdScan(normalizedDomains, config, flags);
       break;
@@ -117,7 +120,7 @@ async function main(): Promise<void> {
     case 'check':
       if (normalizedDomains.length === 0) {
         console.error(`${commandHelp('check')}\n`);
-        process.exit(1);
+        process.exit(EXIT_USAGE);
       }
       await cmdCheck(normalizedDomains[0], config, flags);
       break;
@@ -135,5 +138,5 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   console.error(`Fatal: ${err.message}`);
-  process.exit(1);
+  process.exit(exitCodeFor(err));
 });

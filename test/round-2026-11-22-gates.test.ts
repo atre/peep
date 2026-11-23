@@ -140,7 +140,6 @@ test('securityBreakdownLines lists every non-good security row, nothing for good
   assert.deepEqual(lines, [
     '- Content-Security-Policy: No CSP',
     '- Referrer-Policy: leaks full URL',
-    '~ Access-Control-Allow-Origin: CORS allows all origins (*)',
   ]);
   assert.deepEqual(securityBreakdownLines!(scan({ security: { score: 100, headers: [hsts], formProviders: [] } })), []);
   assert.deepEqual(securityBreakdownLines!(scan({ security: null })), []);

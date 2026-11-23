@@ -10,14 +10,14 @@ Detects signals that could reveal common ownership across a fleet of domains: sh
 ## Deploy gate (the common case)
 
 ```bash
-peep check <domain> --cluster clean                          # exit 0 = pass, 1 = blocked
+peep check <domain> --cluster clean                          # exit 0 = pass, 1 = blocked, 64 = usage error
 peep check <domain> --cluster clean --expect noindex          # pre-launch: deliberate noindex passes, annotated
 peep check <domain> --cluster clean --stage pre-launch        # same, alias
 peep check <domain> --require-email-auth                      # SPF -all/~all + DMARC quarantine/reject enforced
 peep check <domain> --pages /de,/en --require-seo "Open Graph" --min-seo 80   # per-route SEO gate
 ```
 
-Run after every production deploy of a new or changed site. Non-zero exit = report the named violations, fix, re-run — do not leave the site live unfixed without flagging it. `--expect noindex` (aliases `--prelaunch`, `--allow-noindex`, `--stage pre-launch`) is per-invocation only — never bake it into config; drop it the moment indexing turns on.
+Run after every production deploy of a new or changed site. Exit 1 = report the named violations, fix, re-run — do not leave the site live unfixed without flagging it. Exit 64 = the command itself is wrong (unknown `--require-seo` name, bad flag value, missing `--config` file): fix the invocation — it says nothing about the site. `--expect noindex` (aliases `--prelaunch`, `--allow-noindex`, `--stage pre-launch`) is per-invocation only — never bake it into config; drop it the moment indexing turns on.
 
 **Stale local DNS** (freshly cut-over domain, `getaddrinfo ENOTFOUND` while public DNS resolves): peep detects the mismatch and hints; add `--dns 1.1.1.1` to scan through the public resolver without touching system state.
 
@@ -44,7 +44,7 @@ peep report --out audit.json  # full audit: scan + correlate + report file
 peep diff audit-jan.json audit-feb.json   # what changed (prints "compared N field(s), ignored M volatile")
 ```
 
-`--fleet <path>` reads `domains`/`pages` from `fleet.yaml` (default `./fleet.yaml`) when no `.peeprc` fleet is configured; an explicit `.peeprc` domains list or `--pages` always wins.
+`--fleet <path>` reads `domains`/`pages` from `fleet.yaml` (default `./fleet.yaml`) when no `.peeprc` fleet is configured; an explicit `.peeprc` domains list or `--pages` always wins. Pages taken from the file are announced on stderr (`Note: pages from ./fleet.yaml (N routes)`); `scan --only` without `html`/`seo` does not audit them.
 
 ## Interpreting correlation hits
 

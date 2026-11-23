@@ -22,6 +22,8 @@ import {
 } from '../utils.js';
 import { SEO_CHECK_NAMES } from '../scanners/seo.js';
 import { seoHeadline } from './scan.js';
+import { UsageError } from '../cli.js';
+import { SCORED_SECURITY_ROWS } from '../scanners/security.js';
 
 const DEFAULT_SECURITY_THRESHOLD = 50;
 
@@ -291,7 +293,7 @@ export function evaluateCheck(
  */
 export function resolveExpectNoindex(flags: Record<string, string | boolean>): boolean {
   if (flags.stage !== undefined && flags.stage !== 'pre-launch') {
-    throw new Error(
+    throw new UsageError(
       `unknown --stage value: ${String(flags.stage)} (only "pre-launch" is supported)`,
     );
   }
@@ -304,6 +306,21 @@ export function resolveExpectNoindex(flags: Record<string, string | boolean>): b
 }
 
 /**
+ * `--min-score` / `--min-seo`: absent → null. Anything but a number from 0 to
+ * 100 is a usage error — 101 is a gate that can never pass, and "abc" or a bare
+ * flag used to fall back to the default without a word.
+ */
+function parseScoreFlag(flags: Record<string, string | boolean>, name: 'min-score' | 'min-seo'): number | null {
+  const raw = flags[name];
+  if (raw === undefined) return null;
+  const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!Number.isFinite(n) || n < 0 || n > 100) {
+    throw new UsageError(`invalid --${name}: ${raw === true ? '(no value)' : raw} — expected a number from 0 to 100`);
+  }
+  return n;
+}
+
+/**
  * Parse the --cluster/--min-score/--require-security-txt/--expect(-noindex)/
  * --only/--min-seo/--require-seo/--require-email-auth/--expect-hreflang flags
  * shared by `check` into a `CheckGateOptions`. Pulled out so `fleet` can run
@@ -312,8 +329,7 @@ export function resolveExpectNoindex(flags: Record<string, string | boolean>): b
  */
 export function buildCheckGateOptions(flags: Record<string, string | boolean>): CheckGateOptions {
   const clusterOverride = flags.cluster ? String(flags.cluster) : null;
-  const rawScore = typeof flags['min-score'] === 'string' ? Number(flags['min-score']) : NaN;
-  const securityThreshold = Number.isFinite(rawScore) ? rawScore : DEFAULT_SECURITY_THRESHOLD;
+  const securityThreshold = parseScoreFlag(flags, 'min-score') ?? DEFAULT_SECURITY_THRESHOLD;
   const requireSecurityTxt = flags['require-security-txt'] === true;
   // Explicit, per-invocation escape hatch for the deliberate pre-launch pattern
   // (site public for a payment-provider review but kept noindex until go-live).
@@ -321,14 +337,13 @@ export function buildCheckGateOptions(flags: Record<string, string | boolean>): 
   // forgotten noindex after the site actually launches.
   const expectNoindex = resolveExpectNoindex(flags);
   const only = flags.only ? String(flags.only).split(',') : undefined;
-  const rawSeo = typeof flags['min-seo'] === 'string' ? Number(flags['min-seo']) : NaN;
-  const minSeoScore = Number.isFinite(rawSeo) ? rawSeo : null;
+  const minSeoScore = parseScoreFlag(flags, 'min-seo');
   const requiredSeoChecks =
     typeof flags['require-seo'] === 'string' ? String(flags['require-seo']).split(',') : [];
   for (const n of requiredSeoChecks) {
     const name = n.trim();
     if (name !== '' && !SEO_CHECK_NAMES.some((k) => k.toLowerCase() === name.toLowerCase())) {
-      throw new Error(`unknown --require-seo check: ${name} (known: ${SEO_CHECK_NAMES.join(', ')})`);
+      throw new UsageError(`unknown --require-seo check: ${name} (known: ${SEO_CHECK_NAMES.join(', ')})`);
     }
   }
   const requireEmailAuth = flags['require-email-auth'] === true;
@@ -342,7 +357,7 @@ export function buildCheckGateOptions(flags: Record<string, string | boolean>): 
             const g = (glob ?? '').trim();
             const v = (value ?? '').trim();
             if (!g || v !== 'none') {
-              throw new Error(
+              throw new UsageError(
                 `invalid --expect-hreflang entry "${entry.trim()}" — expected <glob>:none, e.g. /blog/*:none`,
               );
             }
@@ -350,7 +365,7 @@ export function buildCheckGateOptions(flags: Record<string, string | boolean>): 
           })
       : [];
   if (flags['expect-noindex'] === true) {
-    throw new Error('--expect-noindex needs a route list, e.g. "/404*" — use --expect noindex for the whole site');
+    throw new UsageError('--expect-noindex needs a route list, e.g. "/404*" — use --expect noindex for the whole site');
   }
   const expectNoindexRoutes =
     typeof flags['expect-noindex'] === 'string'
@@ -372,7 +387,7 @@ export function buildCheckGateOptions(flags: Record<string, string | boolean>): 
 }
 
 export function securityBreakdownLines(r: ScanResult): string[] {
-  return (r.security?.headers ?? []).filter((h) => h.rating !== 'good').map((h) => `${h.rating === 'warning' ? '~' : '-'} ${h.name}: ${h.detail}`);
+  return (r.security?.headers ?? []).filter((h) => h.rating !== 'good' && SCORED_SECURITY_ROWS.includes(h.name)).map((h) => `${h.rating === 'warning' ? '~' : '-'} ${h.name}: ${h.detail}`);
 }
 
 export async function cmdCheck(

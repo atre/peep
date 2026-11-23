@@ -38,6 +38,16 @@
 - Text: a per-page `Canonical:` keeps its scheme; `Favicon:` and the other shortened asset URLs keep an explicit port.
 - `--pages all`: the note for an empty result names the sitemap URL that was fetched, and tells a sitemap that lists only `/` (`the sitemap at <url> lists no page besides /`) from one that was not found.
 
+### CLI strictness
+
+- **Breaking for scripts that test `== 1`:** a mistake in the command itself now exits **64** (`EX_USAGE`), not 1 — an unknown `--require-seo` name, a malformed `--expect-hreflang`, a bare `--expect-noindex`, an unknown `--stage`, `--json` against `--format text`, and a missing argument on `scan`, `check`, `fleet`, `correlate`, `classify`, `report` and `diff`. A failed gate stays 1, and `diff` on an unreadable file stays 1, so CI can tell a typo from a broken site. 2 was not available: it already means "critical".
+- An explicit `--config` path that does not exist or does not parse is a usage error naming the path. It used to fall back to the defaults without a word, so a `check` lost its clusters and thresholds. The implicit search paths (`./.peeprc`, `~/.peeprc`) are still optional.
+- `--min-score` and `--min-seo` accept a number from 0 to 100 only. `--min-score 101` was a gate that could never pass; `--min-score abc` silently became the default.
+- `peep report -j` (also `--json`, `-f json`) is refused: `report` has no JSON on stdout, and the flag used to be ignored. Use `report --out <file>.json`, `correlate -j` or `fleet -j`.
+- `peep <command> --help` lists the flags that command reads, instead of the same 89-line text for every command (`diff --help`: two flags). The flag list of the bare `peep help` is unchanged.
+- `check -v` lists only the security rows that cost points. Informational rows (the CORS `*` default, HTML comments, the CSP script allowlist) no longer appear under a 100/100 score.
+- When `--pages` is not given and the routes come from `fleet.yaml`, a stderr line says so: `Note: pages from ./fleet.yaml (N routes) — pass --pages to override.` `scan` under an `--only` list that names neither `html` nor `seo` does not audit those routes, and the note says that instead (`scan --only whois` no longer grows page audits because a `fleet.yaml` sits in the directory). An explicit `--pages` is always audited; `check`, `fleet`, `correlate` and `report` keep the fleet.yaml routes under any `--only` list.
+
 ## 0.6.1 — 2026-11-23
 
 Fixes from a pre-release re-check of 0.6.0 on loopback fixtures. JSON changes are additive: `robots.sitemapState`, `check.rollup[].fetchFailed`, and `check -j --only …` now carries `http` where it was null. No finding id was renamed; `scan` and `fleet` exit codes are unchanged; `check` now exits 1 in the cases its bullets below list. An IP-literal target no longer gets `email:` and `scan:<d>/whois` findings, and `seo:<d>/sitemap` can now appear for a named sitemap that does not exist.

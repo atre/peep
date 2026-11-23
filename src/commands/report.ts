@@ -5,6 +5,7 @@ import { buildReport, formatReportText, formatReportJson } from '../correlation/
 import { collapseRedirectAliases } from './correlate.js';
 import type { CorrelationReport, PeepConfig, ScanResult } from '../types.js';
 import { c, formatDuration, getCluster, parsePagesFlag, realErrors, writeOutputFile } from '../utils.js';
+import { EXIT_USAGE } from '../cli.js';
 
 export async function cmdReport(
   domains: string[],
@@ -21,7 +22,7 @@ export async function cmdReport(
 
   if (effectiveDomains.length === 0) {
     console.error('No domains specified. Add domains to .peeprc or pass them as arguments.');
-    process.exit(1);
+    process.exit(EXIT_USAGE);
   }
 
   console.log(`\n${c('bold', 'PEEP Full Fleet Audit')}`);

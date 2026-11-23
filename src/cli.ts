@@ -4,6 +4,31 @@ import type { CliArgs } from './types.js';
 
 const COMMANDS = ['scan', 'fleet', 'correlate', 'classify', 'report', 'diff', 'check', 'help', 'version'] as const;
 
+/** Exit code for a mistake in the invocation (sysexits EX_USAGE). 2 is taken: it means "critical" in correlate / report / classify / scan. */
+export const EXIT_USAGE = 64;
+
+/** A mistake in what the user typed — invalid flag value, unknown name, missing argument, unreadable --config. */
+export class UsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UsageError';
+  }
+}
+
+/** Process exit code for an error that reached main(): 64 for a UsageError, 1 for anything else. */
+export function exitCodeFor(err: unknown): number {
+  return err instanceof UsageError ? EXIT_USAGE : 1;
+}
+
+/** Flags a command cannot honour are refused, never ignored. Run right after parseArgs. */
+export function validateCommandFlags(command: string, flags: Record<string, string | boolean>): void {
+  if (command === 'report' && flags.format === 'json') {
+    throw new UsageError(
+      'report has no JSON output on stdout — use "peep report --out <file>.json" (scans + correlation), "peep correlate -j" (correlation) or "peep fleet -j" (scans + gate rollup)',
+    );
+  }
+}
+
 /**
  * Flags that never take a value. Without this list the parser has to guess from
  * the shape of the next token, and any guess eats a domain: `peep scan -q
@@ -98,7 +123,7 @@ export function parseArgs(argv: string[]): CliArgs {
   // than erroring, which is why hub-tui had to spell peep's args out by hand.
   if (flags.json === true) {
     if (typeof flags.format === 'string' && flags.format !== 'json') {
-      throw new Error(`--json conflicts with --format ${flags.format} — pass one or the other`);
+      throw new UsageError(`--json conflicts with --format ${flags.format} — pass one or the other`);
     }
     flags.format = 'json';
   }
@@ -204,8 +229,64 @@ const USAGE_LINES: Record<string, string> = {
   check: 'Usage: peep check <domain> [flags]   Deploy gate: exit 0 = pass, 1 = fail',
 };
 
+const SCANNING_COMMANDS = ['scan', 'fleet', 'correlate', 'classify', 'report', 'check'] as const;
+const GATE_COMMANDS = ['check', 'fleet'] as const;
+const PAGES_FLAG_COMMANDS = ['scan', 'fleet', 'correlate', 'report', 'check'] as const;
+
+/**
+ * Which commands read each flag of FLAGS_HELP. The key is the flag as its entry
+ * starts (`--format`, `-v`). A flag missing here is shown for every command, so
+ * a new flag is never hidden — test/round-2026-11-23-cli.test.ts fails until it is mapped.
+ */
+export const FLAG_COMMANDS: Record<string, readonly string[]> = {
+  '--format': ['scan', 'fleet', 'correlate', 'classify', 'diff', 'check'],
+  '--json': ['scan', 'fleet', 'correlate', 'classify', 'diff', 'check'],
+  '--out': ['scan', 'classify', 'correlate', 'report'],
+  '--config': SCANNING_COMMANDS,
+  '--only': PAGES_FLAG_COMMANDS,
+  '--skip-whois': ['scan', 'fleet', 'correlate', 'report'],
+  '--skip-assets': ['scan', 'fleet', 'correlate', 'report'],
+  '--hash-content': ['scan', 'fleet', 'correlate'],
+  '--skip-content-hash': ['scan', 'fleet', 'correlate'],
+  '--pages': PAGES_FLAG_COMMANDS,
+  '--pages-limit': PAGES_FLAG_COMMANDS,
+  '-v': ['check', 'fleet', 'correlate'],
+  '-q': ['scan', 'fleet', 'correlate'],
+  '--brief': ['scan', 'check', 'fleet'],
+  '--cluster': GATE_COMMANDS,
+  '--min-score': GATE_COMMANDS,
+  '--require-security-txt': GATE_COMMANDS,
+  '--require-email-auth': GATE_COMMANDS,
+  '--min-seo': GATE_COMMANDS,
+  '--require-seo': GATE_COMMANDS,
+  '--expect-hreflang': GATE_COMMANDS,
+  '--expect-noindex': GATE_COMMANDS,
+  '--expect': GATE_COMMANDS,
+  '--stage': GATE_COMMANDS,
+  '--dns': SCANNING_COMMANDS,
+  '--lang': SCANNING_COMMANDS,
+  '--host': SCANNING_COMMANDS,
+  '--fleet': SCANNING_COMMANDS,
+};
+
+/** FLAGS_HELP split into one entry per flag: the flag line plus its continuation lines, verbatim. */
+function flagEntries(): Array<{ key: string; text: string }> {
+  const entries: Array<{ key: string; text: string }> = [];
+  for (const line of FLAGS_HELP.split('\n').slice(1)) {
+    const m = /^  (-{1,2}[a-z][a-z-]*)/.exec(line);
+    if (m) entries.push({ key: m[1], text: line });
+    else if (entries.length) entries[entries.length - 1].text += `\n${line}`;
+  }
+  return entries;
+}
+
 export function commandHelp(command: string): string | null {
-  return USAGE_LINES[command] ? `${USAGE_LINES[command]}\n\n${FLAGS_HELP}` : null;
+  if (!USAGE_LINES[command]) return null;
+  const flags = flagEntries()
+    .filter((e) => !FLAG_COMMANDS[e.key] || FLAG_COMMANDS[e.key].includes(command))
+    .map((e) => e.text)
+    .join('\n');
+  return `${USAGE_LINES[command]}\n\nFLAGS\n${flags}`;
 }
 
 export function printHelp(): void {
@@ -264,10 +345,12 @@ EXIT CODES
   0  All clear
   1  Warnings — isolation score below correlationWarning threshold, or check failed
   2  Critical — shared tracking IDs, cross-cluster violations
+  64 Usage error — invalid flag value, unknown check name, missing argument,
+     --config file missing or unparsable. The command did not run.
 
   Only check is a deploy gate. scan and fleet (text or -j) exit 0 even when
   deploy gates or scanners fail (scan exits 2 only for adult content on a clean
-  cluster; fleet exits 1 only with no domains) — gate with: peep check <domain>
+  cluster) — gate with: peep check <domain>
 
 CONFIG (.peeprc)
   Searched in order: --config path, ./.peeprc, ./.peeprc.json, ~/.peeprc

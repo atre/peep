@@ -65,3 +65,34 @@ export function loadFleetFile(path?: string): FleetFile | null {
     return null;
   }
 }
+
+/** Commands that read `--pages`: scan / check / fleet / report directly, correlate through fleet. */
+const PAGES_COMMANDS = new Set(['scan', 'check', 'fleet', 'correlate', 'report']);
+
+/**
+ * fleet.yaml `pages` as the default `--pages` of a run, with the stderr note
+ * that says so. An explicit `--pages` always wins (nothing adopted, no note).
+ * `scan` under an `--only` list that names neither `html` nor `seo` does not
+ * adopt them: `scan --only whois` must not grow page audits because a
+ * fleet.yaml sits in the directory. Only `scan` is limited — on `check` / `fleet`
+ * the routes are a gate, and `correlate` / `report` compare subpage identifiers.
+ */
+export function adoptFleetPages(
+  command: string,
+  flags: Record<string, string | boolean>,
+  fleetFile: FleetFile | null,
+  label = './fleet.yaml',
+): { pages: string | null; note: string | null } {
+  if (flags.pages || flags.help === true || !fleetFile || fleetFile.pages.length === 0 || !PAGES_COMMANDS.has(command)) {
+    return { pages: null, note: null };
+  }
+  const n = fleetFile.pages.length;
+  const from = `pages from ${label} (${n} route${n === 1 ? '' : 's'})`;
+  if (command === 'scan' && typeof flags.only === 'string') {
+    const only = flags.only.split(',').map((s) => s.trim());
+    if (!only.includes('html') && !only.includes('seo')) {
+      return { pages: null, note: `Note: ${from} not audited — --only ${flags.only} selects neither html nor seo.` };
+    }
+  }
+  return { pages: fleetFile.pages.join(','), note: `Note: ${from} — pass --pages to override.` };
+}

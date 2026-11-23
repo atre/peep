@@ -130,6 +130,9 @@ const HEADER_CHECKS: HeaderCheck[] = [
   },
 ];
 
+/** Rows that move the score: the header checks above and security.txt. Every other row (ACAO, HTML comments, CSP script allowlist) is informational. */
+export const SCORED_SECURITY_ROWS: readonly string[] = [...HEADER_CHECKS.map((check) => check.name), 'security.txt'];
+
 export function scanSecurity(
   headers: Record<string, string>,
   opts?: { hasSecurityTxt?: boolean; commentCount?: number; scriptSources?: string[]; domain?: string },

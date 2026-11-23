@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ScanResult, CorrelationReport, DiffReport, DiffEntry, Severity } from '../types.js';
 import { c, emailAuthChecks } from '../utils.js';
+import { EXIT_USAGE } from '../cli.js';
 
 const CHANGE_TYPES = new Set<DiffEntry['type']>(['analytics_change', 'noindex_change', 'adult_score_change', 'score_change', 'page_change', 'opsec_change']);
 
@@ -428,7 +429,7 @@ export async function cmdDiff(
 
   if (!file1 || !file2) {
     console.error('Usage: peep diff <file1.json> <file2.json>');
-    process.exit(1);
+    process.exit(EXIT_USAGE);
   }
 
   let a: DiffInput;

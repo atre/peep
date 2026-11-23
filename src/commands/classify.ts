@@ -3,6 +3,7 @@ import { mapConcurrent } from '../concurrency.js';
 import type { PeepConfig, OutputFormat } from '../types.js';
 import { c, severityColor, getCluster, writeOutputFile, isAdultCluster, describeHttpStatus, isErrorStatus } from '../utils.js';
 import { collapseRedirectAliases } from './correlate.js';
+import { EXIT_USAGE } from '../cli.js';
 
 export async function cmdClassify(
   domains: string[],
@@ -15,7 +16,7 @@ export async function cmdClassify(
 
   if (targetDomains.length === 0) {
     console.error('No domains specified. Pass domains as arguments or configure .peeprc');
-    process.exit(1);
+    process.exit(EXIT_USAGE);
   }
 
   if (format === 'text') {

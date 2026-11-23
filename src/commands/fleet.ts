@@ -5,6 +5,7 @@ import { rollupFindings, checkFindings } from '../findings.js';
 import { collapseRedirectAliases, foldAliases } from './correlate.js';
 import type { PeepConfig, ScanResult, OutputFormat, Finding } from '../types.js';
 import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, classifyCheckFailure, isFetchFailedFailure, realErrors, hasNoRegistrableDomain, type EmailAuthCheck } from '../utils.js';
+import { EXIT_USAGE } from '../cli.js';
 
 /**
  * Fleet-wide gate result: `evaluateCheck()` run per domain (same gate as
@@ -176,7 +177,7 @@ export async function cmdFleet(
 
   if (domains.length === 0) {
     console.error('No domains specified. Add domains to .peeprc or pass them as arguments.');
-    process.exit(1);
+    process.exit(EXIT_USAGE);
   }
 
   if (format === 'text' && !quiet) {
