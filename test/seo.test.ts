@@ -152,7 +152,7 @@ test('noindex page: canonical/hreflang/JSON-LD not evaluated', () => {
   assert.equal(r.checks.find((c) => c.name === 'Canonical URL'), undefined);
   assert.equal(r.checks.find((c) => c.name === 'Hreflang'), undefined);
   assert.equal(r.checks.find((c) => c.name === 'Structured Data'), undefined);
-  assert.deepEqual(r.skipped, ['Canonical URL', 'Hreflang', 'Structured Data']);
+  assert.deepEqual(r.skipped, ['Meta Description', 'Canonical URL', 'Hreflang', 'Structured Data']);
   assert.equal(r.score, 100);
 });
 
@@ -215,7 +215,7 @@ test('legal-page route headline stays a plain score, not "(partial)" — mirrors
 
 test('noindex legal-page route → still only the noindex triple is skipped (no double-skip)', () => {
   const r = scanSeo({ html: html({ jsonLd: [] }), robots: robots(), hasHreflang: true, statusCode: 200, route: '/privacy', noindex: true });
-  assert.deepEqual(r.skipped, ['Canonical URL', 'Hreflang', 'Structured Data']);
+  assert.deepEqual(r.skipped, ['Meta Description', 'Canonical URL', 'Hreflang', 'Structured Data']);
   assert.equal(r.skipReasons, undefined, 'noindex already explains itself elsewhere — the route-specific reason is only for the non-noindex case');
 });
 

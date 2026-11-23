@@ -330,9 +330,10 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
     } else {
       const sitemapUrl = result.robots.sitemapUrls[0];
       const limit = opts.pagesLimit ?? DEFAULT_PAGES_LIMIT;
-      const urls = sitemapUrl ? await collectSitemapPageUrls(sitemapUrl, domain, limit, opts.config) : [];
+      const sitemapInfo: SitemapFetchInfo = {};
+      const urls = sitemapUrl ? await collectSitemapPageUrls(sitemapUrl, domain, limit, opts.config, sitemapInfo) : [];
       if (urls.length === 0) {
-        result.errors.push({ scanner: 'pages', error: `--pages all: no sitemap pages found at ${sitemapUrl ?? `${origin(domain, opts.config.scheme)}/sitemap.xml`} — audited / only` });
+        result.errors.push({ scanner: 'pages', error: pagesAllEmptyNote(sitemapInfo.fetchedUrl ?? sitemapUrl ?? `${origin(domain, opts.config.scheme)}/sitemap.xml`, sitemapInfo.fetched === true) });
       }
       pageRoutes = [...new Set([...pageRoutes, ...sitemapUrlsToRoutes(urls, domain)])];
     }
@@ -410,11 +411,24 @@ async function auditPages(
       canonicalUrl: null, isNoindex: false, hreflang: [], seoScore: null, seoIssues: [], formEndpoints: [],
     };
     try {
-      const resp = await fetch(url, {
+      let resp = await fetch(url, {
         signal: AbortSignal.timeout(config.timeout),
         headers: buildRequestHeaders(config),
-        redirect: 'follow',
+        redirect: 'manual',
       });
+      const location = resp.status >= 300 && resp.status < 400 ? resp.headers.get('location') : null;
+      if (location) {
+        audit.redirectStatus = resp.status;
+        let next = location;
+        try { next = new URL(location, url).toString(); } catch { /* keep the raw Location */ }
+        try { await resp.body?.cancel(); } catch { /* nothing to release */ }
+        resp = await fetch(next, {
+          signal: AbortSignal.timeout(config.timeout),
+          headers: buildRequestHeaders(config),
+          redirect: 'follow',
+        });
+        audit.redirectedTo = resp.url || next;
+      }
       audit.statusCode = resp.status;
       audit.ok = resp.ok;
       if (!resp.ok) return audit;
@@ -533,6 +547,21 @@ async function fetchSitemap(url: string, config: ScanningConfig): Promise<string
   }
 }
 
+/** What `collectSitemapPageUrls` actually did, for the `--pages all` note. */
+export interface SitemapFetchInfo {
+  /** The sitemap URL that was requested (rebased onto the target for a local scan). */
+  fetchedUrl?: string;
+  /** True once a document that lists pages was read (the sitemap itself, or a child of an index). */
+  fetched?: boolean;
+}
+
+/** The `pages` note of a `--pages all` run that found no route to audit. */
+export function pagesAllEmptyNote(fetchedUrl: string, fetched: boolean): string {
+  return fetched
+    ? `--pages all: the sitemap at ${fetchedUrl} lists no page besides / — audited / only`
+    : `--pages all: no sitemap pages found at ${fetchedUrl} — audited / only`;
+}
+
 /** Collect up to maxPages HTML page URLs from a sitemap, following one level of
  *  <sitemapindex> into child sitemaps when needed. */
 async function collectSitemapPageUrls(
@@ -540,20 +569,26 @@ async function collectSitemapPageUrls(
   domain: string,
   maxPages: number,
   config: ScanningConfig,
+  info: SitemapFetchInfo = {},
 ): Promise<string[]> {
   const local = isLocalTarget(domain, config.scheme);
   const rb = (x: string): string => (local ? rebaseToTarget(x, domain, config.scheme ?? 'https') : x);
-  const xml = await fetchSitemap(rb(sitemapUrl), config);
+  info.fetchedUrl = rb(sitemapUrl);
+  const xml = await fetchSitemap(info.fetchedUrl, config);
   if (!xml) return [];
 
   const parsed = parseSitemap(xml, domain);
-  if (!parsed.isIndex) return parsed.pageUrls.map(rb).filter((x) => isHtmlPageUrl(x, domain)).slice(0, maxPages);
+  if (!parsed.isIndex) {
+    info.fetched = true;
+    return parsed.pageUrls.map(rb).filter((x) => isHtmlPageUrl(x, domain)).slice(0, maxPages);
+  }
 
   // Sitemap index — recurse one level into child sitemaps (no deeper).
   const pages: string[] = [];
   for (const childUrl of parsed.locs.slice(0, MAX_CHILD_SITEMAPS)) {
     const childXml = await fetchSitemap(rb(childUrl), config);
     if (!childXml) continue;
+    info.fetched = true;
     for (const pageUrl of parseSitemap(childXml, domain).pageUrls.map(rb).filter((x) => isHtmlPageUrl(x, domain))) {
       pages.push(pageUrl);
       if (pages.length >= maxPages) return pages;

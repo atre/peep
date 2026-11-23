@@ -29,6 +29,15 @@
 - The `Exposed identifiers` line prints each value once with its sources grouped (`email a@b.example (DNS DMARC rua, ruf)`), kinds in the order email, profile, handle.
 - Behaviour change: the new path and header findings count in the default mode too, so the isolation score of sites that share own asset paths or a header template drops, and `correlate` / `report` can move from exit 0 to 1 against an unchanged `correlationWarning` threshold.
 
+### Redirects and pages
+
+- `scan`: a redirect hop shows its status — `Status: 301 → 200`, `Redirects: 301 → <Location>`. JSON gains `http.hops` (`{ url, status, hsts }` per followed redirect, same order as `http.redirectChain`).
+- An HTTPS redirect hop on the scanned host or its `www.` twin that sends no `Strict-Transport-Security` — on a host that sends none anywhere else in the chain — prints `~ HSTS: redirect hop <url> (<status>) sends no Strict-Transport-Security` in the HTTP block and is the `warn` finding `sec:<domain>/hsts-redirect-hop`. The security score still comes from the final response only.
+- `--pages`: a route that redirects says where and how — `/404.html → /404 (308)`; JSON `pageAudits[].redirectStatus` / `redirectedTo`.
+- SEO: Meta Description is skipped on a noindex page (root and `--pages` routes), like Canonical URL, Hreflang and Structured Data. It no longer lowers the score `--min-seo` judges; `seo.skipped` lists it first.
+- Text: a per-page `Canonical:` keeps its scheme; `Favicon:` and the other shortened asset URLs keep an explicit port.
+- `--pages all`: the note for an empty result names the sitemap URL that was fetched, and tells a sitemap that lists only `/` (`the sitemap at <url> lists no page besides /`) from one that was not found.
+
 ## 0.6.1 — 2026-11-23
 
 Fixes from a pre-release re-check of 0.6.0 on loopback fixtures. JSON changes are additive: `robots.sitemapState`, `check.rollup[].fetchFailed`, and `check -j --only …` now carries `http` where it was null. No finding id was renamed; `scan` and `fleet` exit codes are unchanged; `check` now exits 1 in the cases its bullets below list. An IP-literal target no longer gets `email:` and `scan:<d>/whois` findings, and `seo:<d>/sitemap` can now appear for a named sitemap that does not exist.

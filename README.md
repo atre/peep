@@ -147,7 +147,7 @@ peep check example.com --cluster clean
 | `--skip-assets` | | Skip asset fetching (favicon/CSS/JS downloads). `correlate` / `report` then print `assets skipped (--skip-assets)` under the isolation score (JSON: `assetsSkipped: true`) |
 | `--hash-content` | | Fetch and hash CSS/JS file content (deeper template fingerprinting; on by default) |
 | `--skip-content-hash` | | Skip CSS/JS content hashing — fingerprint by URL only (overrides the default). Correlation then compares the site's own CSS/JS by path (`shared-js-path` / `shared-css-path`), never as a shared hash |
-| `--pages <n\|routes>` | | Number: fetch top N sitemap pages, following one level of sitemap index (catches form/booking endpoints on subpages). Routes: comma-separated paths (e.g. `/de,/fr`) get a per-page SEO/hreflang audit (score plus the failing checks under each route, also in JSON as `pageAudits[].seoIssues`) — for i18n routes a homepage scan can't reach. Works on `scan`, `report` and `check` (where each route becomes a gate). `all`: every HTML page the sitemap lists (index followed one level), audited like explicit routes, capped at 100 — no sitemap → root only plus a `pages` entry in `errors[]` |
+| `--pages <n\|routes>` | | Number: fetch top N sitemap pages, following one level of sitemap index (catches form/booking endpoints on subpages). Routes: comma-separated paths (e.g. `/de,/fr`) get a per-page SEO/hreflang audit (score plus the failing checks under each route, also in JSON as `pageAudits[].seoIssues`) — for i18n routes a homepage scan can't reach. Works on `scan`, `report` and `check` (where each route becomes a gate). `all`: every HTML page the sitemap lists (index followed one level), audited like explicit routes, capped at 100 — no sitemap, or one that lists only `/` → root only plus a `pages` entry in `errors[]` naming the sitemap URL that was fetched |
 | `--pages-limit <n>` | | Raise the `--pages all` cap (default 100) |
 
 > **`--pages` is per invocation.** `report`, `correlate` and `fleet` without `--pages` correlate homepage markup only — an identifier that lives on a subpage (a form or booking id on `/contact`) is never compared across domains, even if an earlier `scan --pages` saw it. Pass it to them too: `peep report --pages 5`.
@@ -179,7 +179,7 @@ Peep runs 11 scanners across three phases, plus two derived scores (`seo`, `secu
 | Scanner | What it checks |
 |---|---|
 | `dns` | A, AAAA, MX, TXT, NS, CNAME, CAA records; Google/Bing/Facebook verification tokens; parsed SPF (`include:`, `ip4:`/`ip6:`, terminal `all`) and `_dmarc` (policy, `rua`/`ruf` mailboxes) with a spoofability verdict (`+ SPF: -all …` / `- DMARC: none — spoofed mail is still delivered`); subdomains without their own `_dmarc` fall back to the organizational domain's record (`dmarcOrg`) |
-| `http` | Status, headers, timing, full redirect chain (manual hop-by-hop, max 10), cookies, X-Robots-Tag |
+| `http` | Status, headers, timing, full redirect chain with each hop's status and HSTS (manual hop-by-hop, max 10), cookies, X-Robots-Tag |
 | `tls` | Certificate issuer, SAN list, protocol, cipher, expiry |
 | `whois` | Registrar, registrant org, creation/expiration dates (RDAP fallback for .dev, .app, etc.; an RDAP 429 is retried once after `Retry-After`, capped at 5 s). Each WHOIS field is read from its own line — an empty field stays empty |
 | `html` | Title, meta/OG tags, Twitter card tags (`twitter:card`, `twitter:image`, etc.), JSON-LD structured data (`@type`, `name`, `sameAs` for cross-site correlation), canonical URL, structure hashes, inline script/style hashes, comments, form/booking endpoints (Formspree, Calendly, Typeform, Tally, etc.); `metaRobots` for noindex detection |
@@ -235,6 +235,8 @@ Peep detects sites that are not yet indexable and marks them as `NOINDEX`. A sit
 - `X-Robots-Tag: noindex` response header is set
 
 `NOINDEX` status is shown prominently in `scan`, `fleet`, and `report` output. The `check` command will fail if the site is still `NOINDEX`.
+
+On a noindex page — the root or a `--pages` route — four SEO checks are skipped, not scored: Meta Description, Canonical URL, Hreflang and Structured Data. `--min-seo` judges the remaining checks, and `--require-seo` cannot fail on a skipped one.
 
 ## Auth-Gated Targets
 
@@ -518,6 +520,17 @@ One real record (`peep scan example.com --json | jq '.findings[] | select(.id | 
   is a hash of the URL, not of the content, carries `hashOf: "url"` (absent =
   content hash). The `correlate` / `report` JSON carries `assetsSkipped: true`
   when the run used `--skip-assets`.
+
+After 0.6.1 (unreleased): `http.hops` lists every followed redirect as
+`{ url, status, hsts }` — the request that answered, its 3xx status, and
+whether it sent `Strict-Transport-Security` — in the same order and length
+as `http.redirectChain`, which holds the raw `Location` values (there is no
+`http.redirects` key). An HTTPS hop on the scanned host or its `www.` twin
+that sends no HSTS, on a host that sends none anywhere else in the chain,
+is the `warn` finding `sec:<domain>/hsts-redirect-hop`; the security score
+is still computed from the final response only. A `--pages` route that
+redirected carries `pageAudits[].redirectStatus` (first hop) and
+`pageAudits[].redirectedTo` (final URL).
 
 Volatile fields (`timestamp`, `duration`, `http.timing`, TLS expiry, per-build
 asset hashes) are never compared by `peep diff`; its footer says how many

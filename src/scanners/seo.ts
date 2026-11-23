@@ -93,7 +93,8 @@ export function scanSeo(input: SeoInput): SeoResult {
       }
     }
 
-    // ── Meta Description ──
+    // ── Meta Description ── (skipped on noindex pages — no search snippet is shown)
+    if (!noindex) {
     const descWeight = 15;
     maxPoints += descWeight;
     if (!html?.metaDescription) {
@@ -113,6 +114,8 @@ export function scanSeo(input: SeoInput): SeoResult {
         points += Math.floor(descWeight / 2);
         checks.push({ name: 'Meta Description', present: true, value: `${len} chars`, rating: 'warning', detail: `${len} chars — may truncate in SERPs, aim for 120-160` });
       }
+    }
+
     }
 
     // ── Canonical URL ── (skipped on noindex pages — doesn't apply)
@@ -278,7 +281,7 @@ export function scanSeo(input: SeoInput): SeoResult {
   let skipped: string[] | undefined;
   let skipReasons: Record<string, string> | undefined;
   if (noindex && htmlScanned) {
-    skipped = ['Canonical URL', 'Hreflang', 'Structured Data'];
+    skipped = ['Meta Description', 'Canonical URL', 'Hreflang', 'Structured Data'];
   } else if (isLegalRoute && htmlScanned) {
     skipped = ['Structured Data'];
     skipReasons = { 'Structured Data': 'legal/utility page — schema not expected' };

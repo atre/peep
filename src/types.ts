@@ -54,6 +54,17 @@ export interface DmarcRecord {
   pct: number | null;
 }
 
+/** One followed redirect: the request that answered 3xx. `redirectChain[i]` is the
+ *  Location `hops[i]` pointed to. */
+export interface HttpHop {
+  /** URL that was requested and answered with a redirect. */
+  url: string;
+  /** Its status (301, 302, 307, 308 …). */
+  status: number;
+  /** True when that response carried a Strict-Transport-Security header. */
+  hsts: boolean;
+}
+
 export interface HttpResult {
   statusCode: number;
   headers: Record<string, string>;
@@ -62,6 +73,9 @@ export interface HttpResult {
   contentType: string | null;
   timing: number;
   redirectChain: string[];
+  /** One entry per followed redirect, same order and length as `redirectChain`.
+   *  Optional: absent in JSON written before this field existed. */
+  hops?: HttpHop[];
   setCookies: string[];
   xRobotsTag: string | null;
   /** URL the final (post-redirect, post-fallback) response came from — its scheme
@@ -412,6 +426,10 @@ export interface PageAudit {
    *  "N/total pass" instead of just the raw score. Optional: absent in JSON
    *  written before this field existed. */
   seoEvaluated?: number;
+  /** Status of the first redirect when the route redirected (301, 308 …). Absent otherwise. */
+  redirectStatus?: number;
+  /** URL the audited document finally came from, when the route redirected. Absent otherwise. */
+  redirectedTo?: string;
 }
 
 // ── Correlation ──

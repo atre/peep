@@ -1,7 +1,7 @@
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { URL as NodeURL } from 'node:url';
-import type { HttpResult } from '../types.js';
+import type { HttpHop, HttpResult } from '../types.js';
 import { readCapped } from '../fetch-guard.js';
 import type { ScanningConfig } from '../types.js';
 import { origin } from '../utils.js';
@@ -179,6 +179,7 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
 
   // Follow redirects manually to capture the full chain (cap at 10)
   const redirectChain: string[] = [];
+  const hops: HttpHop[] = [];
   let currentUrl = url;
   let response: Response | null = null;
   let lastError: unknown = null;
@@ -200,6 +201,7 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
         const location = res.headers.get('location');
         if (location) {
           redirectChain.push(location);
+          hops.push({ url: new URL(currentUrl).toString(), status: res.status, hsts: res.headers.has('strict-transport-security') });
           // Resolve relative URLs
           try {
             currentUrl = new URL(location, currentUrl).toString();
@@ -227,6 +229,7 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
             const location = res.headers.get('location');
             if (location) {
               redirectChain.push(location);
+              hops.push({ url: new URL(httpUrl).toString(), status: res.status, hsts: res.headers.has('strict-transport-security') });
               try {
                 currentUrl = new URL(location, httpUrl).toString();
               } catch {
@@ -290,6 +293,7 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
       contentType: headers['content-type'] ?? null,
       timing,
       redirectChain,
+      hops,
       setCookies,
       xRobotsTag: headers['x-robots-tag'] ?? null,
       finalUrl,

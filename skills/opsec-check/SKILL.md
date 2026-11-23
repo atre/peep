@@ -32,7 +32,7 @@ peep scan <domain> --lang de                          # send Accept-Language (de
 peep scan <domain> --pages /de,/fr                    # per-page SEO/hreflang audit
 ```
 
-Scanners: dns, http, tls, whois, html, analytics, assets, robots, content, security, tech. Derived scores: `security`, `seo` (`n/12 evaluated`; under a partial `--only`, unevaluated checks report "not evaluated", never failing; noindex pages skip Canonical URL / Hreflang / Structured Data and say so).
+Scanners: dns, http, tls, whois, html, analytics, assets, robots, content, security, tech. Derived scores: `security`, `seo` (`n/12 evaluated`; under a partial `--only`, unevaluated checks report "not evaluated", never failing; noindex pages skip Meta Description / Canonical URL / Hreflang / Structured Data and say so).
 
 ## Fleet operations (`.peeprc`, or `fleet.yaml` shared with looksy/texter/trusty)
 

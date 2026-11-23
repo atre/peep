@@ -1,4 +1,4 @@
-import type { ScanResult, Finding } from './types.js';
+import type { ScanResult, Finding, HttpHop } from './types.js';
 import { emailAuthChecks, isExplicitHttpTarget, hasNoRegistrableDomain, classifyCheckFailure } from './utils.js';
 
 function slug(name: string): string {
@@ -32,6 +32,45 @@ function seoSeverityFor(name: string, rating: string): 'crit' | 'warn' | null {
 /** Scan target to print in `peep scan …` hints: keeps an explicit http:// scheme. */
 export function hintTarget(result: Pick<ScanResult, 'domain' | 'url'>): string {
   return isExplicitHttpTarget(result) ? `http://${result.domain}` : result.domain;
+}
+
+/** HTTPS redirect hops on the scanned host (or its `www.` twin) that sent no
+ *  Strict-Transport-Security, on a host that sent none anywhere in the chain.
+ *  An `http:` hop never counts (browsers ignore HSTS there); a host whose later
+ *  hop or final response carries the header is covered and does not count. */
+export function hopsWithoutHsts(result: Pick<ScanResult, 'domain' | 'http'>): HttpHop[] {
+  const http = result.http;
+  if (!http?.hops?.length) return [];
+  const httpsHost = (url: string | null): string | null => {
+    try {
+      const u = new URL(url ?? '');
+      return u.protocol === 'https:' ? u.hostname.toLowerCase() : null;
+    } catch { return null; }
+  };
+  const bare = (h: string): string => h.replace(/^\[|\]$/g, '').replace(/^www\./, '');
+  let target: string;
+  try { target = bare(new URL(`http://${result.domain}`).hostname.toLowerCase()); } catch { return []; }
+  const covered = new Set<string>();
+  for (const h of http.hops) {
+    const host = httpsHost(h.url);
+    if (h.hsts && host) covered.add(host);
+  }
+  const finalHost = httpsHost(http.finalUrl);
+  if (finalHost && http.headers['strict-transport-security']) covered.add(finalHost);
+  return http.hops.filter((h) => {
+    const host = httpsHost(h.url);
+    return !h.hsts && host !== null && bare(host) === target && !covered.has(host);
+  });
+}
+
+/** One sentence naming the hops above, or null when there are none. */
+export function hstsHopNote(result: Pick<ScanResult, 'domain' | 'http'>): string | null {
+  const hops = hopsWithoutHsts(result);
+  if (hops.length === 0) return null;
+  const list = hops.map((h) => `${h.url} (${h.status})`).join(', ');
+  return hops.length === 1
+    ? `redirect hop ${list} sends no Strict-Transport-Security`
+    : `redirect hops ${list} send no Strict-Transport-Security`;
 }
 
 /**
@@ -127,6 +166,21 @@ export function toFindings(result: ScanResult): Finding[] {
       title: `${h.name}: ${h.detail}`,
       detail,
       hint: `peep scan ${target} --only security`,
+    });
+  }
+
+  // A redirect hop is judged on one thing: an HTTPS hop on the scanned host that
+  // sends no HSTS. A direct finding, not a security row, so the score (final
+  // response only) and `check -v`'s breakdown are untouched.
+  const hopNote = gate ? null : hstsHopNote(result);
+  if (hopNote) {
+    findings.push({
+      id: `sec:${domain}/hsts-redirect-hop`,
+      scope: 'site',
+      severity: 'warn',
+      title: `HSTS: ${hopNote}`,
+      detail: hopNote,
+      hint: `peep scan ${target} --only http`,
     });
   }
 

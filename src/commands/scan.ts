@@ -12,7 +12,9 @@ import type {
   SeoResult,
   PageAudit,
   Finding,
+  HttpResult,
 } from '../types.js';
+import { hstsHopNote } from '../findings.js';
 import {
   c,
   formatDuration,
@@ -64,6 +66,33 @@ export function sitemapStateText(
 export function pageHreflangLine(p: PageAudit): string | null {
   if (p.hreflang.length) return `hreflang (${p.hreflang.length}): ${p.hreflang.map((h) => h.lang).join(', ')}`;
   return p.seoIssues.some((ch) => ch.name === 'Hreflang') ? null : 'hreflang: none';
+}
+
+/** `301 → 200` when redirect hops were recorded, else the bare final status. */
+export function httpStatusText(http: Pick<HttpResult, 'statusCode' | 'hops'>): string {
+  return [...(http.hops ?? []).map((h) => h.status), http.statusCode].join(' → ');
+}
+
+/** `301 → <Location>` per hop, comma-separated. JSON written before `hops` existed
+ *  prints the bare chain joined by ` → `. null when nothing redirected. */
+export function httpRedirectsText(http: Pick<HttpResult, 'redirectChain' | 'hops'>): string | null {
+  if (http.redirectChain.length === 0) return null;
+  const hops = http.hops ?? [];
+  if (hops.length !== http.redirectChain.length) return http.redirectChain.join(' → ');
+  return http.redirectChain.map((location, i) => `${hops[i].status} → ${location}`).join(', ');
+}
+
+/** ` → /new/ (308)` for a `--pages` route that redirected, else ''. A target on the
+ *  route's own host prints as path + query, any other host in full. */
+export function pageRedirectNote(p: Pick<PageAudit, 'url' | 'redirectStatus' | 'redirectedTo'>): string {
+  if (!p.redirectStatus || !p.redirectedTo) return '';
+  let shown = p.redirectedTo;
+  try {
+    const from = new URL(p.url);
+    const to = new URL(p.redirectedTo);
+    if (to.host === from.host) shown = `${to.pathname}${to.search}`;
+  } catch { /* keep the raw target */ }
+  return ` → ${shown} (${p.redirectStatus})`;
 }
 
 export function dnsCaaLine(caa: string[]): string {
@@ -365,13 +394,14 @@ function printScanResult(
   // HTTP
   if (result.http) {
     console.log(c('bold', '  HTTP'));
-    console.log(`    Status: ${result.http.statusCode}`);
+    console.log(`    Status: ${httpStatusText(result.http)}`);
     if (result.http.serverHeader) console.log(`    Server: ${result.http.serverHeader}`);
     if (result.http.poweredBy) console.log(`    X-Powered-By: ${result.http.poweredBy}`);
     console.log(`    Timing: ${formatDuration(result.http.timing)}`);
-    if (result.http.redirectChain.length > 0) {
-      console.log(`    Redirects: ${result.http.redirectChain.join(' → ')}`);
-    }
+    const redirectsText = httpRedirectsText(result.http);
+    if (redirectsText) console.log(`    Redirects: ${redirectsText}`);
+    const hopNote = hstsHopNote(result);
+    if (hopNote) console.log(`    ${c('yellow', '~')} HSTS: ${hopNote}`);
     console.log(`    Accept-Language: ${result.http.acceptLanguage ?? c('dim', '(none sent)')}`);
     if (result.http.setCookies.length > 0) {
       console.log(`    Cookies: ${result.http.setCookies.length} set-cookie header(s)`);
@@ -618,7 +648,7 @@ function printScanResult(
           ? 'yellow'
           : scoreColor(result.seo.score);
     const noindexNote = result.seo.skipped?.length
-      ? ` ${c('dim', '— noindex: canonical/hreflang/JSON-LD not scored')}`
+      ? ` ${c('dim', '— noindex: meta description/canonical/hreflang/JSON-LD not scored')}`
       : '';
     console.log(`  ${c(color, headline)}${noindexNote}`);
     for (const check of result.seo.checks) {
@@ -684,16 +714,16 @@ function printScanResult(
     for (const p of result.pageAudits) {
       if (!p.ok) {
         console.log(
-          `    ${c('yellow', p.route)} — ${c('red', p.statusCode ? `HTTP ${p.statusCode}` : 'unreachable')}`,
+          `    ${c('yellow', p.route)}${pageRedirectNote(p)} — ${c('red', p.statusCode ? `HTTP ${p.statusCode}` : 'unreachable')}`,
         );
         continue;
       }
       const seoStr = p.seoScore !== null ? c(scoreColor(p.seoScore), pageSeoLabel(p)) : 'SEO n/a';
       const noindexStr = p.isNoindex ? ` ${c('yellow', '[NOINDEX]')}` : '';
-      console.log(`    ${c('cyan', p.route)} — ${seoStr}${noindexStr}`);
+      console.log(`    ${c('cyan', p.route)}${pageRedirectNote(p)} — ${seoStr}${noindexStr}`);
       if (p.title) console.log(`      Title: ${p.title.slice(0, 70)}`);
       if (p.htmlLang) console.log(`      Lang: ${p.htmlLang}`);
-      if (p.canonicalUrl) console.log(`      Canonical: ${shortenUrl(p.canonicalUrl)}`);
+      if (p.canonicalUrl) console.log(`      Canonical: ${p.canonicalUrl}`);
       const hl = pageHreflangLine(p);
       if (hl) console.log(`      ${p.hreflang.length ? hl : c('yellow', hl)}`);
       if (p.formEndpoints.length) {
@@ -772,7 +802,7 @@ function shortenUrl(url: string): string {
     // For same-domain paths, show path only
     if (u.hostname === 'placeholder.test') return u.pathname;
     // For external URLs, show host + path (truncated)
-    const full = `${u.hostname}${u.pathname}`;
+    const full = `${u.host}${u.pathname}`;
     return full.length > 60 ? full.slice(0, 57) + '...' : full;
   } catch {
     return url.length > 60 ? url.slice(0, 57) + '...' : url;
