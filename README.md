@@ -22,7 +22,7 @@ peep correlate          # Scan the fleet, score how linkable it is
 - **Grey-red classification** — weighted adult-content scoring with cross-cluster leak detection
 - **Commodity-signal discounting** — "any Cloudflare + Astro site" signals are weighted down, so unrelated brands on the same stack don't read as linked
 - **Deploy gate** — `peep check` returns exit 0/1 for CI, with a `--prelaunch` escape hatch
-- **Snapshot diffing** — `peep diff` tracks new/resolved findings and analytics drift between audits
+- **Snapshot diffing** — `peep diff` tracks new/resolved findings, analytics drift and identity drift (profile URLs, exposed e-mails, form endpoints, favicon, CAA, DNSSEC, TLS issuer, WHOIS registrant) between audits
 - **Derived SEO + security scores** — honest `null` instead of a fabricated 0 when a fetch fails
 - **DNS split-brain detection** — catches stale OS negative-cache entries that make a live domain look dead
 - **Zero runtime dependencies** — Node built-ins and global `fetch` only
@@ -129,7 +129,7 @@ peep check example.com --cluster clean
 | `correlate` | Fleet scan + pairwise cross-site correlation matrix |
 | `classify [domain...]` | Grey-red content classification only (defaults to fleet) |
 | `report` | Full fleet audit — scan + correlate + write report file |
-| `diff <fileA> <fileB>` | Compare two JSON scan/report outputs — new/resolved findings, domain changes, analytics drift |
+| `diff <fileA> <fileB>` | Compare two JSON scan/report outputs — new/resolved findings, domain changes, analytics and identity drift |
 | `check <domain>` | Deploy-gate check — verifies the site answers, noindex removed, no adult on clean cluster, security score >= threshold, optional per-route SEO gates (`--pages`, `--min-seo`, `--require-seo`) |
 | `version` | Print version |
 | `help` | Show help |
@@ -315,6 +315,12 @@ peep diff scan-before.json scan-after.json -j
 
 Shows: new/resolved correlation findings, new/removed domains, analytics and third-party ID changes (GA4, AdSense, GTM, Facebook pixel, Clarity, and every vendor key such as a new Stripe key or chat widget appearing on a deploy), SPF/DMARC posture drift, noindex status changes (NOINDEX→LIVE or LIVE→NOINDEX), adult score changes >= 10 points, security-score and SEO-score drift, SEO checks that started/stopped failing, and — for `--pages` route audits present in both files — per-page SEO score, failing checks, canonical and noindex changes (e.g. "/de lost its og:image" between two deploys).
 
+It also compares the identity and linkage surface: JSON-LD types and `sameAs` profile URLs, e-mail addresses and form endpoints found on the page, `exposedIdentifiers` (by kind and value), the root canonical URL, the favicon hash, CAA records, the DNSSEC state, the WHOIS registrant organization, and the TLS issuer and SAN list. A field is compared only when both files carry it, so a baseline written before a field existed never reads as a removal. In `-j` output these entries have `type: "opsec_change"`; the canonical URL is a `page_change`.
+
+A field that is present but not shaped the way peep writes it (a hand-edited file, a much older peep) is skipped, never fatal: the text report prints `skipped: <domain>: <field> (unexpected shape)`, `-j` lists it in `compared.skipped`, and a diff with a skipped field says `No differences in the compared fields — N field(s) skipped.` instead of `No differences found.`
+
+The summary line counts a `--pages` route that appeared or disappeared as added / removed, not as changed.
+
 `diff` compares only these semantic fields. Volatile data — timestamps, timings, TLS expiry countdowns, per-build asset hashes — is never compared, so a Next.js redeploy with no real change diffs clean.
 
 ## `peep check` — Deploy Gate
@@ -487,7 +493,8 @@ One real record (`peep scan example.com --json | jq '.findings[] | select(.id | 
 
 Volatile fields (`timestamp`, `duration`, `http.timing`, TLS expiry, per-build
 asset hashes) are never compared by `peep diff`; its footer says how many
-fields were compared and which were ignored. `peep diff` reads all three
+fields were compared and which were ignored, and `compared.skipped` lists any
+field it could not read (`<domain>: <field>`). `peep diff` reads all three
 envelope shapes above, plus a bare `ScanResult[]` array and a correlation
 report.
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `peep diff` compares the identity and linkage surface: JSON-LD types and `sameAs`, exposed e-mail addresses, form endpoints, `exposedIdentifiers`, the root canonical URL, the favicon hash, CAA records, the DNSSEC state, the WHOIS registrant organization, the TLS issuer and SAN list. A field is compared only when both files carry it. In `-j` these entries have the new type `opsec_change` (additive).
+- `peep diff` no longer stops on a field of an unexpected shape (for example `dns.dmarc` as a string): the field is skipped, the text report prints `skipped: <domain>: <field> (unexpected shape)`, `-j` carries `compared.skipped` (additive), and a clean diff with a skipped field says `No differences in the compared fields — N field(s) skipped.`
+- `peep diff` summary: a `--pages` route that appeared or disappeared counts as added / removed (was: changed). The entries keep `type: "page_change"`.
+
 ## 0.6.1 — 2026-11-23
 
 Fixes from a pre-release re-check of 0.6.0 on loopback fixtures. JSON changes are additive: `robots.sitemapState`, `check.rollup[].fetchFailed`, and `check -j --only …` now carries `http` where it was null. No finding id was renamed; `scan` and `fleet` exit codes are unchanged; `check` now exits 1 in the cases its bullets below list. An IP-literal target no longer gets `email:` and `scan:<d>/whois` findings, and `seo:<d>/sitemap` can now appear for a named sitemap that does not exist.

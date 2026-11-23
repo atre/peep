@@ -501,7 +501,8 @@ export interface DiffEntry {
     | 'noindex_change'
     | 'adult_score_change'
     | 'score_change'
-    | 'page_change';
+    | 'page_change'
+    | 'opsec_change';
   domain?: string;
   detail: string;
   severity?: Severity;
@@ -516,7 +517,7 @@ export interface DiffReport {
   /** How many semantic fields buildDiff actually compared, and which volatile
    *  fields (timestamps, timing, per-build hashes) it deliberately ignored —
    *  so "0 change(s)" reads as "compared and clean", not "compared nothing". */
-  compared?: { fields: number; ignored: string[] };
+  compared?: { fields: number; ignored: string[]; skipped?: string[] };
 }
 
 // ── Check ──

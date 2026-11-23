@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import type { ScanResult, CorrelationReport, DiffReport, DiffEntry, Severity } from '../types.js';
 import { c, emailAuthChecks } from '../utils.js';
 
-const CHANGE_TYPES = new Set<DiffEntry['type']>(['analytics_change', 'noindex_change', 'adult_score_change', 'score_change', 'page_change']);
+const CHANGE_TYPES = new Set<DiffEntry['type']>(['analytics_change', 'noindex_change', 'adult_score_change', 'score_change', 'page_change', 'opsec_change']);
 
 /** Fields buildDiff deliberately never compares — deploy-to-deploy noise
  *  (timestamps, timing, per-build asset hashes) that would make every diff
@@ -35,6 +35,9 @@ export interface DiffInput {
 export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: string): DiffReport {
   const changes: DiffEntry[] = [];
   const stats: DiffStats = { fields: 0 };
+  const skipped: string[] = [];
+  let routesAdded = 0;
+  let routesRemoved = 0;
 
   const scansA = a.scans ?? [];
   const scansB = b.scans ?? [];
@@ -98,7 +101,12 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
     const otherIds = (a: typeof sa) => (a.analytics?.other ?? []).filter((o) => !o.name.startsWith('DNS:')).map((o) => `${o.name}: ${o.id}`);
     diffIdSet(stats, changes, domain, 'third-party', otherIds(sa), otherIds(sb));
     // Email posture: an SPF/DMARC record that vanished (or appeared) between snapshots
-    diffEmailAuth(stats, changes, domain, sa.dns, sb.dns);
+    const badAuth = (['spf', 'dmarc'] as const).find((k) => [sa.dns, sb.dns].some((d) => {
+      const v = section(d)?.[k];
+      return v != null && (typeof v !== 'object' || Array.isArray(v));
+    }));
+    if (badAuth) skipped.push(`${domain}: dns.${badAuth}`);
+    else guarded(skipped, domain, 'dns.spf/dns.dmarc', () => diffEmailAuth(stats, changes, domain, sa.dns, sb.dns));
 
     // Score drift (security headers, SEO) — the deploy-to-deploy regressions a
     // baseline exists to catch. Volatile fields (timestamps, timing, asset
@@ -116,13 +124,34 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
       if (ta !== tb) changes.push({ type: 'page_change', domain, detail: `${domain}: title ${ta == null ? '(none)' : `"${ta}"`} → ${tb == null ? '(none)' : `"${tb}"`}` });
     }
 
+    // OPSEC surface: identity and linkage fields. Each one is compared only
+    // when BOTH snapshots carry it (see section() / strList() / scalar()).
+    const ha = section(sa.html);
+    const hb = section(sb.html);
+    guarded(skipped, domain, 'html.canonicalUrl', () => diffValue(stats, changes, domain, 'canonical', scalar(ha?.canonicalUrl), scalar(hb?.canonicalUrl), 'page_change'));
+    guarded(skipped, domain, 'html.jsonLd', () => {
+      const ja = jsonLdNodes(ha?.jsonLd);
+      const jb = jsonLdNodes(hb?.jsonLd);
+      diffList(stats, changes, domain, 'JSON-LD type', ja?.types, jb?.types);
+      diffList(stats, changes, domain, 'JSON-LD sameAs', ja?.sameAs, jb?.sameAs);
+    });
+    guarded(skipped, domain, 'html.emails', () => diffList(stats, changes, domain, 'exposed email', strList(ha?.emails), strList(hb?.emails)));
+    guarded(skipped, domain, 'html.formEndpoints', () => diffList(stats, changes, domain, 'form endpoint', strList(ha?.formEndpoints), strList(hb?.formEndpoints)));
+    guarded(skipped, domain, 'exposedIdentifiers', () => diffList(stats, changes, domain, 'exposed identifier', identifierKeys(sa.exposedIdentifiers), identifierKeys(sb.exposedIdentifiers)));
+    guarded(skipped, domain, 'assets.faviconHash', () => diffValue(stats, changes, domain, 'favicon hash', scalar(section(sa.assets)?.faviconHash), scalar(section(sb.assets)?.faviconHash)));
+    guarded(skipped, domain, 'dns.caa', () => diffList(stats, changes, domain, 'CAA record', strList(section(sa.dns)?.caa), strList(section(sb.dns)?.caa)));
+    guarded(skipped, domain, 'whois.dnssec', () => diffValue(stats, changes, domain, 'DNSSEC', dnssecState(scalar(section(sa.whois)?.dnssec)), dnssecState(scalar(section(sb.whois)?.dnssec))));
+    guarded(skipped, domain, 'whois.registrantOrg', () => diffValue(stats, changes, domain, 'WHOIS registrant', scalar(section(sa.whois)?.registrantOrg), scalar(section(sb.whois)?.registrantOrg)));
+    guarded(skipped, domain, 'tls.issuer', () => diffValue(stats, changes, domain, 'TLS issuer', scalar(section(sa.tls)?.issuer), scalar(section(sb.tls)?.issuer)));
+    guarded(skipped, domain, 'tls.san', () => diffList(stats, changes, domain, 'TLS SAN', strList(section(sa.tls)?.san), strList(section(sb.tls)?.san)));
+
     // Per-page audits (--pages routes): a page that lost its og:image or
     // flipped to noindex between deploys shows up here.
     const pagesA = new Map((sa.pageAudits ?? []).map((p) => [p.route, p]));
     const pagesB = new Map((sb.pageAudits ?? []).map((p) => [p.route, p]));
     for (const [route, pb] of pagesB) {
       const pa = pagesA.get(route);
-      if (!pa) { changes.push({ type: 'page_change', domain, detail: `${domain}${route}: route added` }); continue; }
+      if (!pa) { changes.push({ type: 'page_change', domain, detail: `${domain}${route}: route added` }); routesAdded++; continue; }
       stats.fields += 4; // ok, isNoindex, canonicalUrl, title
       if (pa.ok !== pb.ok) {
         changes.push({ type: 'page_change', domain, detail: `${domain}${route}: ${pa.ok ? 'OK' : 'unreachable'} → ${pb.ok ? 'OK' : `unreachable (HTTP ${pb.statusCode ?? '?'})`}` });
@@ -138,7 +167,7 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
       diffScore(stats, changes, domain, `${route} SEO score`, pa.seoScore, pb.seoScore, 'page_change');
       diffFailingChecks(stats, changes, domain, route, pa.seoIssues, pb.seoIssues, 'page_change');
     }
-    for (const route of pagesA.keys()) if (!pagesB.has(route)) changes.push({ type: 'page_change', domain, detail: `${domain}${route}: route removed` });
+    for (const route of pagesA.keys()) if (!pagesB.has(route)) { changes.push({ type: 'page_change', domain, detail: `${domain}${route}: route removed` }); routesRemoved++; }
   }
 
   // Correlation findings diff
@@ -172,12 +201,108 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
   }
 
   const summary = {
-    added: changes.filter((ch) => ch.type === 'new_domain' || ch.type === 'new_finding').length,
-    removed: changes.filter((ch) => ch.type === 'removed_domain' || ch.type === 'resolved_finding').length,
-    changed: changes.filter((ch) => CHANGE_TYPES.has(ch.type)).length,
+    added: changes.filter((ch) => ch.type === 'new_domain' || ch.type === 'new_finding').length + routesAdded,
+    removed: changes.filter((ch) => ch.type === 'removed_domain' || ch.type === 'resolved_finding').length + routesRemoved,
+    changed: changes.filter((ch) => CHANGE_TYPES.has(ch.type)).length - routesAdded - routesRemoved,
   };
 
-  return { fileA, fileB, timestamp: new Date().toISOString(), changes, summary, compared: { fields: stats.fields, ignored: VOLATILE_FIELDS } };
+  return { fileA, fileB, timestamp: new Date().toISOString(), changes, summary, compared: { fields: stats.fields, ignored: VOLATILE_FIELDS, skipped } };
+}
+
+/** Run one comparison. A field that is present but not shaped the way peep
+ *  writes it (hand-edited JSON, a much older peep) is skipped and named in
+ *  `compared.skipped` as `<domain>: <field>` instead of crashing the diff. */
+function guarded(skipped: string[], domain: string, field: string, fn: () => void): void {
+  try { fn(); } catch { skipped.push(`${domain}: ${field}`); }
+}
+
+/** A scanner section as a loose record; undefined when the snapshot has none
+ *  (scanner skipped or failed), so every field read from it is "not carried". */
+function section(s: unknown): Record<string, unknown> | undefined {
+  return s !== null && typeof s === 'object' && !Array.isArray(s) ? (s as Record<string, unknown>) : undefined;
+}
+
+/** A list-of-strings field. undefined = the snapshot does not carry it; throws on any other shape. */
+function strList(v: unknown): string[] | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) throw new TypeError('unexpected shape');
+  return v as string[];
+}
+
+/** A string-or-null field. undefined = the snapshot does not carry it; throws on any other shape. */
+function scalar(v: unknown): string | null | undefined {
+  if (v === undefined) return undefined;
+  if (v !== null && typeof v !== 'string') throw new TypeError('unexpected shape');
+  return v as string | null;
+}
+
+/** JSON-LD nodes folded into the two lists diff compares: every non-null `type`, every `sameAs` URL. */
+function jsonLdNodes(v: unknown): { types: string[]; sameAs: string[] } | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v)) throw new TypeError('unexpected shape');
+  const types: string[] = [];
+  const sameAs: string[] = [];
+  for (const n of v) {
+    const node = section(n);
+    if (!node) throw new TypeError('unexpected shape');
+    const type = scalar(node.type);
+    if (type) types.push(type);
+    sameAs.push(...(strList(node.sameAs) ?? []));
+  }
+  return { types, sameAs };
+}
+
+/** `exposedIdentifiers` as `<kind> <value>` keys: the source is left out, so the
+ *  same mailbox seen in a second place is not a new identifier. */
+function identifierKeys(v: unknown): string[] | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v)) throw new TypeError('unexpected shape');
+  return v.map((i) => {
+    const id = section(i);
+    if (!id || typeof id.kind !== 'string' || typeof id.value !== 'string') throw new TypeError('unexpected shape');
+    return `${id.kind} ${id.value}`;
+  });
+}
+
+/** WHOIS prints `signedDelegation`, RDAP gives `signed`: one state, so a lookup
+ *  that falls back from one source to the other does not read as drift. */
+function dnssecState(v: string | null | undefined): string | null | undefined {
+  if (v == null) return v;
+  return /unsigned/i.test(v) ? 'unsigned' : /sign/i.test(v) ? 'signed' : v.trim().toLowerCase();
+}
+
+/** Added / removed entries of a list field (set difference, never index-wise).
+ *  Not compared and not counted when either snapshot does not carry the field. */
+function diffList(
+  stats: DiffStats,
+  changes: DiffEntry[],
+  domain: string,
+  label: string,
+  a: string[] | undefined,
+  b: string[] | undefined,
+): void {
+  if (a === undefined || b === undefined) return;
+  stats.fields++;
+  const setA = new Set(a);
+  const setB = new Set(b);
+  for (const v of setB) if (!setA.has(v)) changes.push({ type: 'opsec_change', domain, detail: `${domain}: new ${label}: ${v}` });
+  for (const v of setA) if (!setB.has(v)) changes.push({ type: 'opsec_change', domain, detail: `${domain}: removed ${label}: ${v}` });
+}
+
+/** A changed string-or-null field; null prints as `(none)`. Same both-sides rule as diffList. */
+function diffValue(
+  stats: DiffStats,
+  changes: DiffEntry[],
+  domain: string,
+  label: string,
+  a: string | null | undefined,
+  b: string | null | undefined,
+  type: DiffEntry['type'] = 'opsec_change',
+): void {
+  if (a === undefined || b === undefined) return;
+  stats.fields++;
+  if (a === b) return;
+  changes.push({ type, domain, detail: `${domain}: ${label} ${a ?? '(none)'} → ${b ?? '(none)'}` });
 }
 
 function diffScore(
@@ -336,12 +461,18 @@ export async function cmdDiff(
   console.log(`  ${file1}  →  ${file2}`);
   console.log(`  ${changes.length} change(s): +${summary.added} added, -${summary.removed} removed, ~${summary.changed} changed\n`);
 
+  const skipped = report.compared?.skipped ?? [];
+  for (const s of skipped) console.log(c('yellow', `  skipped: ${s} (unexpected shape)`));
+  if (skipped.length > 0) console.log('');
+
   const comparedFooter = report.compared
     ? `  compared ${report.compared.fields} field(s), ignored ${report.compared.ignored.length} volatile (${report.compared.ignored.join(', ')})`
     : '';
 
   if (changes.length === 0) {
-    console.log(c('green', '  No differences found.'));
+    console.log(skipped.length > 0
+      ? c('yellow', `  No differences in the compared fields — ${skipped.length} field(s) skipped.`)
+      : c('green', '  No differences found.'));
     if (comparedFooter) console.log(c('dim', comparedFooter));
     return;
   }
