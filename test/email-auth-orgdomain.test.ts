@@ -30,13 +30,13 @@ function scan(over: Partial<ScanResult> = {}): ScanResult {
   };
 }
 
-/** Fake resolver: every lookup NXDOMAINs except TXT names listed in `txt` (and MX when given). Records every TXT name queried. */
+/** Fake resolver: the host has an A record (it exists); every other lookup NXDOMAINs except TXT names listed in `txt` (and MX when given). Records every TXT name queried. */
 function fakeClient(txt: Record<string, string[]>, mx: Array<{ exchange: string; priority: number }> = []): DnsClient & { txtQueried: string[] } {
   const nx = () => Promise.reject(Object.assign(new Error('queryTxt ENOTFOUND'), { code: 'ENOTFOUND' }));
   const txtQueried: string[] = [];
   const client = {
     txtQueried,
-    resolve4: nx, resolve6: nx, resolveNs: nx, resolveCname: nx, resolveCaa: nx,
+    resolve4: () => Promise.resolve(['192.0.2.10']), resolve6: nx, resolveNs: nx, resolveCname: nx, resolveCaa: nx,
     resolveMx: () => (mx.length ? Promise.resolve(mx) : nx()),
     resolveTxt: (host: string) => {
       txtQueried.push(host);

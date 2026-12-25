@@ -189,8 +189,8 @@ test('fixed-penalty isolation score: 1 critical → big drop', () => {
   const { findings, matrix } = computeCorrelation(scans, {});
   const report = buildReport(scans, findings, matrix);
   // 1 pairwise critical = -25 (normalizer=1 for 2 domains), so score should be <= 75
-  assert.ok(report.score <= 75, `Score should be <= 75 with 1 critical, got ${report.score}`);
-  assert.ok(report.score > 0, 'Score should still be above 0');
+  assert.ok(report.score! <= 75, `Score should be <= 75 with 1 critical, got ${report.score}`);
+  assert.ok(report.score! > 0, 'Score should still be above 0');
 });
 
 test('fixed-penalty score: many domains with no issues = 100', () => {
@@ -309,7 +309,7 @@ test('large fleet with infrastructure sharing does NOT score 0', () => {
   const { findings, matrix } = computeCorrelation(scans, clusters);
   const report = buildReport(scans, findings, matrix);
   // With normalization + same-cluster downgrades, score should be well above 0
-  assert.ok(report.score > 50, `9-domain same-cluster fleet should score > 50, got ${report.score}`);
+  assert.ok(report.score! > 50, `9-domain same-cluster fleet should score > 50, got ${report.score}`);
 });
 
 test('fleet-wide critical still penalizes heavily even in large fleet', () => {
@@ -320,7 +320,7 @@ test('fleet-wide critical still penalizes heavily even in large fleet', () => {
   const { findings, matrix } = computeCorrelation(scans, {});
   const report = buildReport(scans, findings, matrix);
   // Fleet-wide critical = -25, should not be diluted
-  assert.ok(report.score <= 75, `Fleet-wide critical should still penalize, got ${report.score}`);
+  assert.ok(report.score! <= 75, `Fleet-wide critical should still penalize, got ${report.score}`);
 });
 
 // ── Feature #8: Same-cluster scoring downgrades ──
@@ -382,10 +382,11 @@ test('shared JSON-LD sameAs → high finding', () => {
   assert.equal(jsonLdFinding!.severity, 'high');
 });
 
-test('fleet-wide JSON-LD sameAs on 2+ sites → high finding', () => {
+test('fleet-wide JSON-LD sameAs on 3+ sites → high finding', () => {
   const scans = [
     makeScan('a.com', { html: makeHtml({ jsonLd: [{ type: 'Person', name: 'A', url: null, sameAs: ['https://github.com/shared'] }] }) }),
     makeScan('b.com', { html: makeHtml({ jsonLd: [{ type: 'Person', name: 'B', url: null, sameAs: ['https://github.com/shared'] }] }) }),
+    makeScan('c.com', { html: makeHtml({ jsonLd: [{ type: 'Person', name: 'C', url: null, sameAs: ['https://github.com/shared'] }] }) }),
   ];
   const { findings } = computeCorrelation(scans, {});
   const fleet = findings.find((f) => f.type === 'fleet-wide-jsonld-sameas');
@@ -486,10 +487,11 @@ test('shared CSP form provider → shared-form-provider medium finding', () => {
   assert.ok(f!.detail.includes('calendly.com'));
 });
 
-test('fleet-wide CSP form provider on 2+ sites → fleet-wide-form-provider finding', () => {
+test('fleet-wide CSP form provider on 3+ sites → fleet-wide-form-provider finding', () => {
   const scans = [
     makeScan('a.com', { security: makeSecurity(['formspree.io']) }),
     makeScan('b.com', { security: makeSecurity(['formspree.io']) }),
+    makeScan('c.com', { security: makeSecurity(['formspree.io']) }),
   ];
   const { findings } = computeCorrelation(scans, {});
   const f = findings.find((x) => x.type === 'fleet-wide-form-provider');
@@ -552,7 +554,7 @@ test('commodity-only fleet stays better-isolated than a GA4-linked fleet', () =>
   const reportG = buildReport(genuine, rG.findings, rG.matrix);
 
   assert.ok(
-    reportC.score > reportG.score,
+    reportC.score! > reportG.score!,
     `commodity fleet (${reportC.score}) should out-isolate a GA4-linked fleet (${reportG.score})`,
   );
 });

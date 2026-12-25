@@ -1,4 +1,4 @@
-import type { SecurityResult, SecurityHeader } from '../types.js';
+import type { SecurityResult, SecurityHeader, SecurityTxtSummary } from '../types.js';
 
 interface HeaderCheck {
   name: string;
@@ -133,9 +133,20 @@ const HEADER_CHECKS: HeaderCheck[] = [
 /** Rows that move the score: the header checks above and security.txt. Every other row (ACAO, HTML comments, CSP script allowlist) is informational. */
 export const SCORED_SECURITY_ROWS: readonly string[] = [...HEADER_CHECKS.map((check) => check.name), 'security.txt'];
 
+/** What makes a published security.txt invalid under RFC 9116, which requires
+ *  `Contact` and `Expires`. Empty = valid. */
+export function securityTxtProblems(summary: SecurityTxtSummary): string[] {
+  const problems: string[] = [];
+  if (summary.contacts.length === 0) problems.push('no Contact field');
+  if (!summary.expires) problems.push('no Expires field');
+  else if (summary.expiresInDays === null) problems.push('Expires is not a valid date');
+  else if (summary.expiresInDays < 0) problems.push(`expired ${-summary.expiresInDays}d ago`);
+  return problems;
+}
+
 export function scanSecurity(
   headers: Record<string, string>,
-  opts?: { hasSecurityTxt?: boolean; commentCount?: number; scriptSources?: string[]; domain?: string },
+  opts?: { hasSecurityTxt?: boolean; securityTxt?: SecurityTxtSummary | null; commentCount?: number; scriptSources?: string[]; domain?: string },
 ): SecurityResult {
   const results: SecurityHeader[] = [];
   let points = 0;
@@ -165,7 +176,17 @@ export function scanSecurity(
   if (opts?.hasSecurityTxt != null) {
     const secTxtWeight = 5;
     maxPoints += secTxtWeight;
-    if (opts.hasSecurityTxt) {
+    const secTxtProblems = opts.hasSecurityTxt && opts.securityTxt ? securityTxtProblems(opts.securityTxt) : [];
+    if (opts.hasSecurityTxt && secTxtProblems.length > 0) {
+      points += Math.floor(secTxtWeight / 2);
+      results.push({
+        name: 'security.txt',
+        present: true,
+        value: 'invalid',
+        rating: 'warning',
+        detail: `security.txt published but not valid (RFC 9116): ${secTxtProblems.join('; ')}`,
+      });
+    } else if (opts.hasSecurityTxt) {
       points += secTxtWeight;
       results.push({
         name: 'security.txt',

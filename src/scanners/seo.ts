@@ -1,4 +1,4 @@
-import type { SeoResult, SeoCheck, HtmlResult, RobotsResult } from '../types.js';
+import type { SeoResult, SeoCheck, HtmlResult, RobotsResult, HreflangAlternate } from '../types.js';
 
 interface SeoInput {
   html: HtmlResult | null;
@@ -39,6 +39,71 @@ interface SeoInput {
   route?: string;
   /** --expect-hreflang matched this route: Hreflang is skipped, not scored. */
   hreflangExpectedNone?: boolean;
+  /** Final URL of the page being scored. With it the canonical and the hreflang
+   *  self-reference are judged against the page; without it both stay presence-only. */
+  pageUrl?: string;
+  /** Host the canonical is expected on: the page's own host, or — on a local /
+   *  preview target, whose canonical names the production host by design — the
+   *  host the root page's canonical names. Undefined = the host is not compared. */
+  canonicalHost?: string;
+  /** The page's `<link rel="alternate" hreflang>` pairs. Validated when non-empty. */
+  hreflang?: HreflangAlternate[];
+  /** Routes that list this page as an hreflang alternate while this page has no
+   *  alternate back to them (known under `--pages` only). */
+  hreflangOneWay?: string[];
+}
+
+/** Path of a URL for page comparison: no host, query or hash, and a trailing
+ *  slash is ignored. Null when the URL cannot be parsed. */
+export function pagePathKey(href: string, base?: string): string | null {
+  try {
+    const path = new URL(href, base).pathname.replace(/\/+$/, '');
+    return path === '' ? '/' : path;
+  } catch {
+    return null;
+  }
+}
+
+/** An hreflang value: `x-default`, or language[-Script][-REGION] in BCP 47 shape
+ *  (`en`, `en-GB`, `zh-Hans`, `es-419`). Shape only — no registry lookup. */
+export function isValidHreflangCode(code: string): boolean {
+  return /^x-default$/i.test(code) || /^[a-z]{2,3}(-[a-z]{4})?(-(?:[a-z]{2}|\d{3}))?$/i.test(code);
+}
+
+/** What is wrong with a page's hreflang set. Empty = valid. */
+export function hreflangProblems(alternates: HreflangAlternate[], pageUrl: string | undefined, oneWay: string[]): string[] {
+  const problems: string[] = [];
+  const invalid = [...new Set(alternates.map((h) => h.lang).filter((l) => !isValidHreflangCode(l)))];
+  if (invalid.length) problems.push(`invalid code ${invalid.join(', ')}`);
+  if (!alternates.some((h) => /^x-default$/i.test(h.lang))) problems.push('no x-default');
+  const self = pageUrl ? pagePathKey(pageUrl) : null;
+  if (self && !alternates.some((h) => pagePathKey(h.href, pageUrl) === self)) {
+    problems.push('no self-reference (no alternate points at this page)');
+  }
+  if (oneWay.length) problems.push(`one-way: listed by ${oneWay.join(', ')} with no link back`);
+  return problems;
+}
+
+const bareHost = (h: string): string => h.toLowerCase().replace(/^www\./, '');
+
+/** Canonical against the page it sits on: another host is bad, another path a
+ *  warning. Without a page URL (or with one that does not parse) it is not judged.
+ *  A relative canonical is on the page's host by definition, so only its path is compared. */
+function judgeCanonical(canonical: string, pageUrl: string | undefined, expectedHost: string | undefined): { rating: 'good' | 'warning' | 'bad'; detail: string } {
+  if (!pageUrl) return { rating: 'good', detail: canonical };
+  let page: URL;
+  try { page = new URL(pageUrl); } catch { return { rating: 'good', detail: canonical }; }
+  let target: URL;
+  try { target = new URL(canonical, page); } catch { return { rating: 'bad', detail: `${canonical} — not a valid URL` }; }
+  const absolute = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(canonical);
+  if (absolute && expectedHost && bareHost(target.hostname) !== bareHost(expectedHost)) {
+    return { rating: 'bad', detail: `${canonical} — points to another host (expected ${expectedHost})` };
+  }
+  const pagePath = pagePathKey(page.href) ?? '/';
+  if (pagePathKey(target.href) !== pagePath) {
+    return { rating: 'warning', detail: `${canonical} — points to another path (this page is ${pagePath})` };
+  }
+  return { rating: 'good', detail: canonical };
 }
 
 /** Path segments that mark a legal/utility page, where Structured Data isn't
@@ -100,7 +165,7 @@ export function scanSeo(input: SeoInput): SeoResult {
     if (!html?.metaDescription) {
       checks.push({ name: 'Meta Description', present: false, value: null, rating: 'missing', detail: 'No meta description — Google may generate its own snippet' });
     } else {
-      const len = html.metaDescription.length;
+      const len = [...html.metaDescription].length; // code points: an emoji is one character, not two UTF-16 units
       if (len >= 120 && len <= 160) {
         points += descWeight;
         checks.push({ name: 'Meta Description', present: true, value: `${len} chars`, rating: 'good', detail: `${len} chars — optimal length` });
@@ -122,11 +187,17 @@ export function scanSeo(input: SeoInput): SeoResult {
     if (!noindex) {
       const canonicalWeight = 10;
       maxPoints += canonicalWeight;
-      if (html?.canonicalUrl) {
-        points += canonicalWeight;
-        checks.push({ name: 'Canonical URL', present: true, value: html.canonicalUrl, rating: 'good', detail: html.canonicalUrl });
-      } else {
+      const canonical = html?.canonicalUrl ?? null;
+      const distinctCanonicals = html?.canonicalUrls ?? [];
+      if (!canonical) {
         checks.push({ name: 'Canonical URL', present: false, value: null, rating: 'missing', detail: 'No canonical URL — risk of duplicate content issues' });
+      } else if (distinctCanonicals.length > 1) {
+        checks.push({ name: 'Canonical URL', present: true, value: canonical, rating: 'bad', detail: `${distinctCanonicals.length} different canonical URLs (${distinctCanonicals.join(', ')}) — search engines ignore conflicting canonicals` });
+      } else {
+        const verdict = judgeCanonical(canonical, input.pageUrl, input.canonicalHost);
+        if (verdict.rating === 'good') points += canonicalWeight;
+        else if (verdict.rating === 'warning') points += Math.floor(canonicalWeight / 2);
+        checks.push({ name: 'Canonical URL', present: true, value: canonical, rating: verdict.rating, detail: verdict.detail });
       }
     }
 
@@ -197,10 +268,18 @@ export function scanSeo(input: SeoInput): SeoResult {
     if (!noindex && !isLegalRoute) {
       const ldWeight = 10;
       maxPoints += ldWeight;
-      if (html?.jsonLd?.length) {
+      const ldErrors = html?.jsonLdErrors ?? 0;
+      const ldErrorText = `${ldErrors} JSON-LD block${ldErrors === 1 ? ' does' : 's do'} not parse`;
+      if (html?.jsonLd?.length && ldErrors > 0) {
+        points += Math.floor(ldWeight / 2);
+        const types = html.jsonLd.map((j) => j.type).filter(Boolean);
+        checks.push({ name: 'Structured Data', present: true, value: `${html.jsonLd.length} item(s)`, rating: 'warning', detail: `JSON-LD: ${types.join(', ') || 'present'} — ${ldErrorText}` });
+      } else if (html?.jsonLd?.length) {
         points += ldWeight;
         const types = html.jsonLd.map((j) => j.type).filter(Boolean);
         checks.push({ name: 'Structured Data', present: true, value: `${html.jsonLd.length} item(s)`, rating: 'good', detail: `JSON-LD: ${types.join(', ') || 'present'}` });
+      } else if (ldErrors > 0) {
+        checks.push({ name: 'Structured Data', present: true, value: null, rating: 'warning', detail: `${ldErrorText} — no valid structured data` });
       } else {
         checks.push({ name: 'Structured Data', present: false, value: null, rating: 'missing', detail: 'No JSON-LD structured data — limits rich snippet eligibility' });
       }
@@ -211,7 +290,11 @@ export function scanSeo(input: SeoInput): SeoResult {
     if (!noindex && !input.hreflangExpectedNone) {
       const hreflangWeight = 5;
       maxPoints += hreflangWeight;
-      if (input.hasHreflang) {
+      const alternates = input.hreflang ?? [];
+      const hreflangIssues = alternates.length ? hreflangProblems(alternates, input.pageUrl, input.hreflangOneWay ?? []) : [];
+      if (hreflangIssues.length) {
+        checks.push({ name: 'Hreflang', present: true, value: `${alternates.length} alternate(s)`, rating: 'warning', detail: `hreflang (${alternates.length}): ${hreflangIssues.join('; ')}` });
+      } else if (input.hasHreflang || alternates.length) {
         points += hreflangWeight;
         checks.push({ name: 'Hreflang', present: true, value: 'present', rating: 'good', detail: 'hreflang alternate links configured for i18n' });
       } else if (input.siteHreflang?.length) {
@@ -231,8 +314,16 @@ export function scanSeo(input: SeoInput): SeoResult {
     const robotsWeight = 5;
     if (robots?.robotsTxt) {
       maxPoints += robotsWeight;
-      points += robotsWeight;
-      checks.push({ name: 'robots.txt', present: true, value: 'present', rating: 'good', detail: 'robots.txt found' });
+      const summary = robots.robotsSummary;
+      const blocked = summary?.blocksAll ? 'all crawlers (Disallow: / for *)'
+        : summary?.blockedAgents.some((a) => /^googlebot$/i.test(a)) ? 'Googlebot (Disallow: /)' : null;
+      if (blocked && !noindex) {
+        // An indexable page behind a robots.txt that shuts the crawler out: it cannot be crawled at all.
+        checks.push({ name: 'robots.txt', present: true, value: 'blocks crawlers', rating: 'bad', detail: `robots.txt blocks ${blocked} — the site cannot be crawled` });
+      } else {
+        points += robotsWeight;
+        checks.push({ name: 'robots.txt', present: true, value: 'present', rating: 'good', detail: blocked ? `robots.txt found — blocks ${blocked}, as expected on a noindex page` : 'robots.txt found' });
+      }
     } else if (!input.robotsTxtUnknown) {
       maxPoints += robotsWeight;
       checks.push({ name: 'robots.txt', present: false, value: null, rating: 'missing', detail: 'No robots.txt — crawlers have no directives' });

@@ -1,0 +1,70 @@
+{
+  "about": "fleet.yaml cases that every reader of the shared file must parse the same way (peep, looksy). Each case holds the yaml text and the four lists it yields; a key that is absent reads as an empty list. Every case has at least one domain, so a reader that refuses a file without domains can load them all.",
+  "cases": [
+    {
+      "name": "block lists, plain",
+      "yaml": "domains:\n  - a.example\n  - b.example\npages:\n  - /\n  - /about\n",
+      "expect": { "domains": ["a.example", "b.example"], "pages": ["/", "/about"], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "block list with quoted items and trailing comments",
+      "yaml": "domains:\n  - \"a.example\"   # apex\n  - www.a.example # www\npages: [\"/\"]\n",
+      "expect": { "domains": ["a.example", "www.a.example"], "pages": ["/"], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "inline list with a trailing comment",
+      "yaml": "domains: [a.example, b.example]  # both hosts\n",
+      "expect": { "domains": ["a.example", "b.example"], "pages": [], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "inline lists with single and double quotes",
+      "yaml": "domains: ['a.example', \"b.example\"]\npages: ['/', \"/de/\"]\n",
+      "expect": { "domains": ["a.example", "b.example"], "pages": ["/", "/de/"], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "scalar values",
+      "yaml": "domains: a.example\npages: /\n",
+      "expect": { "domains": ["a.example"], "pages": ["/"], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "quoted scalar with a comment",
+      "yaml": "domains: \"a.example\" # only one\n",
+      "expect": { "domains": ["a.example"], "pages": [], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "full-line comments and blank lines inside a block list",
+      "yaml": "# fleet\n\ndomains:\n  # the apex\n  - a.example\n\n  - b.example\n",
+      "expect": { "domains": ["a.example", "b.example"], "pages": [], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "CRLF line ends",
+      "yaml": "domains:\r\n  - a.example\r\n  - b.example\r\npages: [/, /de/]\r\n",
+      "expect": { "domains": ["a.example", "b.example"], "pages": ["/", "/de/"], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "tab indentation",
+      "yaml": "domains:\n\t- a.example\n\t- b.example\n",
+      "expect": { "domains": ["a.example", "b.example"], "pages": [], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "all four keys",
+      "yaml": "domains: [a.example]\npages: [/]\nlocales: [en, de]\nviewports: [mobile, desktop]\n",
+      "expect": { "domains": ["a.example"], "pages": ["/"], "locales": ["en", "de"], "viewports": ["mobile", "desktop"] }
+    },
+    {
+      "name": "an unknown key does not leak into a list",
+      "yaml": "owner:\n  - someone\ndomains:\n  - a.example\n",
+      "expect": { "domains": ["a.example"], "pages": [], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "empty inline list",
+      "yaml": "domains: [a.example]\npages: []\n",
+      "expect": { "domains": ["a.example"], "pages": [], "locales": [], "viewports": [] }
+    },
+    {
+      "name": "a key given twice: the later one wins",
+      "yaml": "domains:\n  - a.example\ndomains:\n  - b.example\n",
+      "expect": { "domains": ["b.example"], "pages": [], "locales": [], "viewports": [] }
+    }
+  ]
+}

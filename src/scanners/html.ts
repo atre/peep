@@ -14,7 +14,9 @@ function decodeHtmlEntities(str: string): string {
 }
 
 export function scanHtml(html: string): HtmlResult {
-  const metaRobots = extractMetaTag(html, 'robots') ?? extractMetaTag(html, 'googlebot');
+  const metaRobots = extractRobotsMetas(html);
+  const canonicals = extractLinks(html, 'canonical');
+  const jsonLd = extractJsonLd(html);
   const rawTitle = extractMeta(html, /<title[^>]*>([^<]+)<\/title>/i);
   return {
     title: rawTitle ? decodeHtmlEntities(rawTitle) : null,
@@ -25,7 +27,8 @@ export function scanHtml(html: string): HtmlResult {
     metaRobots: metaRobots ?? null,
     ogTags: extractOgTags(html),
     twitterCards: extractTwitterCards(html),
-    canonicalUrl: extractLink(html, 'canonical'),
+    canonicalUrl: canonicals[0] ?? null,
+    ...(canonicals.length > 1 ? { canonicalUrls: canonicals } : {}),
     scriptSources: extractAttributes(html, /<script[^>]+src=['"]([^'"]+)['"]/gi),
     stylesheetSources: extractStylesheets(html),
     htmlLang: extractAttribute(html, /<html[^>]+lang=['"]([^'"]+)['"]/i),
@@ -37,7 +40,8 @@ export function scanHtml(html: string): HtmlResult {
     ),
     inlineStyleHashes: extractInlineHashes(html, /<style[^>]*>([\s\S]*?)<\/style>/gi),
     comments: extractComments(html),
-    jsonLd: extractJsonLd(html),
+    jsonLd: jsonLd.items,
+    ...(jsonLd.errors > 0 ? { jsonLdErrors: jsonLd.errors } : {}),
     formEndpoints: extractFormEndpoints(html),
     emails: extractEmails(html),
   };
@@ -64,6 +68,22 @@ function extractMetaTag(html: string, name: string): string | null {
     if (match?.[1]) return decodeHtmlEntities(match[1].trim());
   }
   return null;
+}
+
+/** Every `<meta name="robots">` and `<meta name="googlebot">` content in document
+ *  order, joined with ", " — a `noindex` in any one of them is in the result, so
+ *  the most restrictive directive wins. Null when the page has none. */
+function extractRobotsMetas(html: string): string | null {
+  const values: string[] = [];
+  const tagRe = /<meta\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(html)) !== null) {
+    const tag = m[0];
+    if (!/\bname=["'](?:robots|googlebot)["']/i.test(tag)) continue;
+    const content = /\bcontent="([^"]*)"/i.exec(tag)?.[1] ?? /\bcontent='([^']*)'/i.exec(tag)?.[1];
+    if (content?.trim()) values.push(decodeHtmlEntities(content.trim()));
+  }
+  return values.length ? values.join(', ') : null;
 }
 
 function extractOgTags(html: string): Record<string, string> {
@@ -115,13 +135,18 @@ function extractTwitterCards(html: string): Record<string, string> {
   return tags;
 }
 
-function extractLink(html: string, rel: string): string | null {
+/** Every distinct href of `<link rel="…">` tags with this rel, in document order. */
+function extractLinks(html: string, rel: string): string[] {
   const re = new RegExp(
     `<link[^>]+rel=['"]${escapeRegex(rel)}['"][^>]+href=['"]([^'"]+)['"]/?>`,
-    'i',
+    'gi',
   );
-  const match = html.match(re);
-  return match?.[1] ?? null;
+  const out: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(html)) !== null) {
+    if (match[1] && !out.includes(match[1])) out.push(match[1]);
+  }
+  return out;
 }
 
 function extractAttributes(html: string, pattern: RegExp): string[] {
@@ -299,8 +324,9 @@ function walkJsonLd(value: unknown, depth: number, out: JsonLdData[]): void {
   for (const v of Object.values(obj)) walkJsonLd(v, depth + 1, out);
 }
 
-function extractJsonLd(html: string): JsonLdData[] {
+function extractJsonLd(html: string): { items: JsonLdData[]; errors: number } {
   const results: JsonLdData[] = [];
+  let errors = 0;
   const re = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   let match: RegExpExecArray | null;
   while ((match = re.exec(html)) !== null) {
@@ -323,8 +349,9 @@ function extractJsonLd(html: string): JsonLdData[] {
         }
       }
     } catch {
-      // Malformed JSON-LD — skip
+      // Malformed JSON-LD — counted, so the report can say a block does not parse
+      errors++;
     }
   }
-  return results;
+  return { items: results, errors };
 }

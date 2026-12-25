@@ -72,6 +72,47 @@ export function orgDomain(host: string): string | null {
   return labels.slice(-orgLabels).join('.');
 }
 
+/** Names to ask for CAA, in order: the host itself, then each parent up to and
+ *  including the organisational domain (RFC 8659 §3 climbs the tree; a public
+ *  suffix is not asked). A host that is its own organisational domain, or is not
+ *  a DNS name, is asked alone. */
+export function caaLookupNames(host: string): string[] {
+  const org = orgDomain(host);
+  if (!org) return [host];
+  const labels = host.trim().toLowerCase().replace(/\.$/, '').split('.');
+  const names = [host];
+  for (let i = 1; i < labels.length; i++) {
+    const parent = labels.slice(i).join('.');
+    names.push(parent);
+    if (parent === org) break;
+  }
+  return names;
+}
+
+/** True for a host the record queries can speak for: a dotted DNS name, not an
+ *  IP literal, not `host:port`, not a single label such as `localhost`. */
+function isDnsName(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/\.$/, '');
+  return h.includes('.') && !h.includes(':') && !/^\d+(\.\d+){3}$/.test(h);
+}
+
+/** True when the OS resolver (hosts file, mDNS, split DNS) knows a name the
+ *  record queries all answered NXDOMAIN for. A client without `lookup` — a
+ *  resolver pinned with --dns, a test fake — is taken at its word. */
+async function resolvesLocally(host: string, client: DnsClient): Promise<boolean> {
+  const lookup = (client as unknown as { lookup?: (name: string) => Promise<unknown> }).lookup;
+  if (typeof lookup !== 'function') return false;
+  try {
+    await lookup.call(client, host);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Error text of the dns scanner when the name does not exist. */
+export const DNS_NXDOMAIN_ERROR = 'name does not resolve (NXDOMAIN) — DNS records and email authentication were not evaluated';
+
 export async function scanDns(domain: string, dnsServer?: string, client: DnsClient = resolverFor(dnsServer)): Promise<DnsResult> {
   const result: DnsResult = {
     a: [],
@@ -103,43 +144,50 @@ export async function scanDns(domain: string, dnsServer?: string, client: DnsCli
         .catch(() => null)
     : Promise.resolve(null);
 
+  // Error codes of the six record queries on the host itself. All six answering
+  // ENOTFOUND means the name does not exist — see the check after Promise.all.
+  const baseFailures: Array<string | undefined> = [];
+  const baseFailed = (e: unknown): void => {
+    baseFailures.push((e as NodeJS.ErrnoException | undefined)?.code);
+  };
+
   const jobs = [
     client
       .resolve4(domain)
       .then((r) => {
         result.a = r;
       })
-      .catch(() => {}),
+      .catch(baseFailed),
     client
       .resolve6(domain)
       .then((r) => {
         result.aaaa = r;
       })
-      .catch(() => {}),
+      .catch(baseFailed),
     client
       .resolveMx(domain)
       .then((r) => {
         result.mx = r.map((m) => ({ exchange: m.exchange, priority: m.priority }));
       })
-      .catch(() => {}),
+      .catch(baseFailed),
     client
       .resolveTxt(domain)
       .then((r) => {
         result.txt = r.map((t) => t.join(''));
       })
-      .catch(() => {}),
+      .catch(baseFailed),
     client
       .resolveNs(domain)
       .then((r) => {
         result.ns = r;
       })
-      .catch(() => {}),
+      .catch(baseFailed),
     client
       .resolveCname(domain)
       .then((r) => {
         result.cname = r;
       })
-      .catch(() => {}),
+      .catch(baseFailed),
     // DMARC lives on its own label; a missing record is the common case, not an error.
     client
       .resolveTxt(`_dmarc.${domain}`)
@@ -148,12 +196,21 @@ export async function scanDns(domain: string, dnsServer?: string, client: DnsCli
         if (rec) result.dmarc = parseDmarc(rec);
       })
       .catch(() => {}),
-    client
-      .resolveCaa(domain)
-      .then((r) => {
-        result.caa = r.map(formatCaa).filter((s): s is string => s !== null);
-      })
-      .catch(() => {}),
+    // CAA is inherited: a name without its own record set is governed by the
+    // closest parent that has one (RFC 8659 §3).
+    (async () => {
+      for (const name of caaLookupNames(domain)) {
+        try {
+          const found = (await client.resolveCaa(name)).map(formatCaa).filter((s): s is string => s !== null);
+          if (found.length === 0) continue;
+          result.caa = found;
+          if (name !== domain) result.caaInheritedFrom = name;
+          return;
+        } catch {
+          // no CAA at this name — ask the parent
+        }
+      }
+    })(),
     orgDmarcJob,
     ...DKIM_SELECTORS.map((selector) =>
       client
@@ -167,6 +224,19 @@ export async function scanDns(domain: string, dnsServer?: string, client: DnsCli
   ];
 
   await Promise.all(jobs);
+
+  // A name that does not exist has no records to judge: "SPF missing" would be a
+  // verdict about nothing. Throwing lands in the scan's errors[] as a dns scanner
+  // error (finding `scan:<domain>/dns`) and leaves `dns` null, which every
+  // consumer already reads as "not evaluated".
+  if (
+    baseFailures.length === 6 &&
+    baseFailures.every((code) => code === 'ENOTFOUND') &&
+    isDnsName(domain) &&
+    !(await resolvesLocally(domain, client))
+  ) {
+    throw new Error(DNS_NXDOMAIN_ERROR);
+  }
 
   if (org && !result.dmarc) {
     const orgDmarc = await orgDmarcJob;

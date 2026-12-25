@@ -1,10 +1,10 @@
 import { scanDomain, type ScanOptions } from '../scanners/index.js';
 import { mapConcurrent } from '../concurrency.js';
-import { evaluateCheck, buildCheckGateOptions } from './check.js';
-import { rollupFindings, checkFindings } from '../findings.js';
+import { evaluateCheck, buildCheckGateOptions, gateHintFlags } from './check.js';
+import { rollupFindings, checkFindings, gateFailureKey } from '../findings.js';
 import { collapseRedirectAliases, foldAliases } from './correlate.js';
 import type { PeepConfig, ScanResult, OutputFormat, Finding } from '../types.js';
-import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, classifyCheckFailure, isFetchFailedFailure, realErrors, hasNoRegistrableDomain, type EmailAuthCheck } from '../utils.js';
+import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, isFetchFailedFailure, realErrors, hasNoRegistrableDomain, type EmailAuthCheck } from '../utils.js';
 import { EXIT_USAGE } from '../cli.js';
 
 /**
@@ -41,11 +41,11 @@ export interface FailureRollupEntry {
  * callers decide how to render the count-1 tail.
  */
 /** Fold each domain's deploy-gate failures into its `findings` so the rollup sees them. */
-export function attachCheckFindings(results: ScanResult[], checkResults: FleetCheckResult[]): void {
+export function attachCheckFindings(results: ScanResult[], checkResults: FleetCheckResult[], gateFlags = ''): void {
   for (const cr of checkResults) {
     if (cr.failures.length === 0) continue;
     const r = results.find((x) => x.domain === cr.domain);
-    if (r) r.findings = [...(r.findings ?? []), ...checkFindings(r, cr.failures)];
+    if (r) r.findings = [...(r.findings ?? []), ...checkFindings(r, cr.failures, gateFlags)];
   }
 }
 
@@ -62,7 +62,7 @@ export function rollupCheckFailures(results: FleetCheckResult[], aliases: Array<
   for (const r of ordered) {
     const site = siteOf.get(r.domain) ?? r.domain;
     for (const failure of r.failures) {
-      const { route, name } = classifyCheckFailure(failure);
+      const { route, name } = gateFailureKey(failure);
       const key = route ? `${route}\0${name}` : name;
       if (seenOnSite.has(`${site}\n${key}`)) continue; // one site counts once per check, even if it fired twice or on its alias too
       seenOnSite.add(`${site}\n${key}`);
@@ -82,6 +82,32 @@ export function rollupCheckFailures(results: FleetCheckResult[], aliases: Array<
       ...(e.fetchFailed.length > 0 ? { fetchFailed: e.fetchFailed } : {}),
     }))
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
+/**
+ * Per-domain failure lists for the `-v` detail, folded like the rollup: a host
+ * that redirects to another scanned host lists only the failures its site does
+ * not list (same route and check), and drops out when none are left. `site` is
+ * the host an alias row belongs to, null for a site's own row. Passing rows are left out.
+ */
+export function foldCheckDetail(
+  results: FleetCheckResult[],
+  aliases: Array<{ from: string; to: string }> = [],
+): Array<{ domain: string; site: string | null; failures: string[] }> {
+  const byDomain = new Map(results.map((r) => [r.domain, r]));
+  const siteOf = new Map(aliases.filter((a) => byDomain.has(a.to)).map((a) => [a.from, a.to]));
+  const keyOf = (failure: string): string => {
+    const { route, name } = gateFailureKey(failure);
+    return route ? `${route}\0${name}` : name;
+  };
+  const out: Array<{ domain: string; site: string | null; failures: string[] }> = [];
+  for (const r of results) {
+    const site = siteOf.get(r.domain) ?? null;
+    const siteKeys = site ? new Set(byDomain.get(site)!.failures.map(keyOf)) : null;
+    const failures = siteKeys ? r.failures.filter((f) => !siteKeys.has(keyOf(f))) : r.failures;
+    if (failures.length > 0) out.push({ domain: r.domain, site, failures });
+  }
+  return out;
 }
 
 /** Render one rollup entry as the "same check fails on N/10 domains" line (or
@@ -215,7 +241,7 @@ export async function cmdFleet(
     const { failures, notes } = evaluateCheck(r.domain, r, config.fleet.clusters, gateOpts);
     return { domain: r.domain, passed: failures.length === 0, failures, notes };
   });
-  attachCheckFindings(results, checkResults);
+  attachCheckFindings(results, checkResults, gateHintFlags(flags));
   const { aliases } = collapseRedirectAliases(results);
   const rollup = rollupCheckFailures(checkResults, aliases);
 
@@ -283,12 +309,20 @@ export async function cmdFleet(
         console.error(`    ${e.domains[0].padEnd(30)} ${e.route ? `${e.route}: ${rollupDisplayName(e)}` : rollupDisplayName(e)}`);
       }
     }
-    if (verbose && checkResults.some((cr) => cr.failures.length > 0)) {
+    if (rollup.length === 0) {
+      // Never silent on a clean run — and never "all pass" when --only left gates unjudged.
+      const sites = foldAliases(checkResults, aliases).length;
+      const only = fleetScanOptions.only;
+      console.error(only?.length
+        ? `${label}${c('yellow', `deploy gates: ${sites} site(s), no failure — only ${only.join(',')} scanned, other gates not evaluated`)}`
+        : `${label}${c('green', `deploy gates: ${sites} site(s), all pass`)}`);
+    }
+    const detail = verbose ? foldCheckDetail(checkResults, aliases) : [];
+    if (detail.length > 0) {
       console.error(`${label}${c('dim', 'Per-domain deploy-gate detail (-v):')}`);
-      for (const cr of checkResults) {
-        if (cr.failures.length === 0) continue;
-        console.error(`    ${c('cyan', cr.domain)}`);
-        for (const f of cr.failures) console.error(`      ${c('red', '✗')} ${f}`);
+      for (const row of detail) {
+        console.error(`    ${c('cyan', row.domain)}${row.site ? c('dim', ` → ${row.site} (same site; shared failures are listed there)`) : ''}`);
+        for (const f of row.failures) console.error(`      ${c('red', '✗')} ${f}`);
       }
     }
   } else if (format === 'json') {

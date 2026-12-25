@@ -355,7 +355,7 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
     const value = parts.join(' ');
     if (dmarc.policy === 'reject' || dmarc.policy === 'quarantine') {
       if (dmarc.pct !== null && dmarc.pct < 100) out.push({ name: 'DMARC', rating: 'warning', value, detail: `p=${dmarc.policy} applies to only ${dmarc.pct}% of mail` });
-      else out.push({ name: 'DMARC', rating: 'good', value, detail: `p=${dmarc.policy} — spoofed mail is ${dmarc.policy === 'reject' ? 'rejected' : 'quarantined'}` });
+      else out.push({ name: 'DMARC', rating: 'good', value, detail: `spoofed mail is ${dmarc.policy === 'reject' ? 'rejected' : 'quarantined'}` });
     } else if (dmarc.policy === 'none') {
       const dkimHint = dkim.length ? ' — DKIM present, safe to move to p=quarantine' : '';
       out.push({ name: 'DMARC', rating: 'warning', value, detail: `p=none — monitoring only, spoofed mail is still delivered${dkimHint}` });
@@ -402,13 +402,20 @@ export function dmarcFixSuggestion(domain: string, r: ScanResult): string | null
   const identifiers = collectExposedIdentifiers(r);
   const bySource = (source: string) => identifiers.find((i) => i.kind === 'email' && i.source === source)?.value;
   // A guessed postmaster@<domain> is offered only when the domain has a mail exchange to receive it.
-  const rua = bySource('DNS DMARC rua') ?? bySource('security.txt Contact') ?? bySource('DNS CAA iodef') ?? bySource('HTML mailto')
+  const rua = bySource('DNS DMARC rua') ?? bySource('security.txt Contact') ?? bySource('DNS CAA iodef') ?? bySource('HTML page')
     ?? (mailExchanges(r.dns.mx).length > 0 ? `postmaster@${domain}` : null);
   const ruaTag = rua ? `; rua=mailto:${rua}` : '';
 
   if (!dmarc) {
     if (sendsNoMail(r.dns)) {
-      return '→ fix: no MX and no SPF sender — publish the null-sender set: _dmarc TXT "v=DMARC1; p=reject;" · TXT "v=spf1 -all" · MX "0 ."';
+      // Name only the records this host does not publish yet. A null MX (`0 .`) is
+      // an MX record, so "no MX" is said only when there is none at all.
+      const missing = ['_dmarc TXT "v=DMARC1; p=reject;"'];
+      if (!r.dns.spf) missing.push('TXT "v=spf1 -all"');
+      if (r.dns.mx.length === 0) missing.push('MX "0 ."');
+      const lead = r.dns.mx.length === 0 ? 'no MX and no SPF sender' : 'no mail exchange and no SPF sender';
+      const what = missing.length === 3 ? 'the null-sender set' : 'the rest of the null-sender set';
+      return `→ fix: ${lead} — publish ${what}: ${missing.join(' · ')}`;
     }
     return `→ fix: set _dmarc TXT "v=DMARC1; p=quarantine${ruaTag}"`;
   }
@@ -461,7 +468,8 @@ export function collectExposedIdentifiers(r: ScanResult): ExposedIdentifier[] {
     if (/^\S+@\S+$/.test(email)) add(email, 'security.txt Contact');
   }
 
-  for (const email of r.html?.emails ?? []) add(email, 'HTML mailto');
+  // `html.emails` holds mailto: links and addresses in visible text alike — one label for both.
+  for (const email of r.html?.emails ?? []) add(email, 'HTML page');
 
   // Profile URLs — case kept, URL paths are case-sensitive
   for (const item of r.html?.jsonLd ?? []) {

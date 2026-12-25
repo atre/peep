@@ -165,6 +165,12 @@ function sharedAssetPaths(aEntries: AssetEntry[], aDomain: string, bEntries: Ass
 
 const MIN_PERMISSIONS_DIRECTIVES = 5;
 const MIN_CSP_DIRECTIVES = 4;
+// The directive-set part ignores every host and keyword, so it needs a longer
+// policy to mean anything: default/script/style/img-src alone is everyone's CSP.
+const MIN_CSP_SET_DIRECTIVES = 8;
+// A fleet-wide rollup of one shared value needs three sites. On two sites the
+// pairwise finding already states the fact, and a second finding doubles its penalty.
+const FLEET_ROLLUP_MIN_SITES = 3;
 
 /** The three hand-set policy headers of one site, each normalised so that
  *  per-request and per-site noise (nonces, hashes, the site's own host, order,
@@ -192,7 +198,13 @@ function headerPolicyParts(headers: Record<string, string>, domain: string): Arr
       });
       return [name, ...[...new Set(tokens)].sort()].join(' ');
     }).join('; ');
-    parts.push({ label: `CSP skeleton (${names.length} directives)`, key: `csp:${skeleton}` });
+    parts.push({ label: `CSP policy (${names.length} directives)`, key: `csp:${skeleton}` });
+  }
+  // The weaker CSP part: the same directive names, and the same directives closed with
+  // 'none', whatever hosts each site allows. The caller drops it when the full policy matched.
+  if (names.length >= MIN_CSP_SET_DIRECTIVES) {
+    const set = names.map((name) => (directives[name].length === 1 && directives[name][0] === "'none'" ? `${name}='none'` : name)).join(';');
+    parts.push({ label: `CSP directive set (${names.length} directives)`, key: `cspset:${set}` });
   }
 
   const trio = ['cross-origin-opener-policy', 'cross-origin-embedder-policy', 'cross-origin-resource-policy']
@@ -749,7 +761,11 @@ export function computeCorrelation(
         // Shared security-header policy — at least two of the three hand-set
         // parts identical; one common preset alone is not a fingerprint.
         const bPartKeys = new Set(headerPolicyParts(b.http.headers ?? {}, b.domain).map((p) => p.key));
-        const sharedParts = headerPolicyParts(a.http.headers ?? {}, a.domain).filter((p) => bPartKeys.has(p.key));
+        const matchedParts = headerPolicyParts(a.http.headers ?? {}, a.domain).filter((p) => bPartKeys.has(p.key));
+        // The directive set is the fallback of the full CSP policy, never a second part beside it.
+        const sharedParts = matchedParts.some((p) => p.key.startsWith('csp:'))
+          ? matchedParts.filter((p) => !p.key.startsWith('cspset:'))
+          : matchedParts;
         if (sharedParts.length >= 2) {
           const sameClusterHeaders = sameCluster(a.domain, b.domain);
           similarity += 4 * sharedParts.length;
@@ -833,7 +849,7 @@ export function computeCorrelation(
     }
   }
   for (const [url, domains] of Object.entries(sameAsMap)) {
-    if (domains.length >= 2) {
+    if (domains.length >= FLEET_ROLLUP_MIN_SITES) {
       findings.push(finding('fleet-wide-jsonld-sameas', 'high', domains,
         `JSON-LD sameAs URL shared across ${domains.length} sites: ${url}`,
         `Same social profile / identity link: ${domains.join(', ')}`));
@@ -850,7 +866,7 @@ export function computeCorrelation(
     }
   }
   for (const [ep, domains] of Object.entries(formEndpointMap)) {
-    if (domains.length >= 2) {
+    if (domains.length >= FLEET_ROLLUP_MIN_SITES) {
       findings.push(finding('fleet-wide-form-endpoint', 'high', domains,
         `Form endpoint shared across ${domains.length} sites: ${ep.slice(0, 60)}`,
         `Same form/booking service: ${domains.join(', ')}`));
@@ -866,7 +882,7 @@ export function computeCorrelation(
     }
   }
   for (const [provider, domains] of Object.entries(formProviderMap)) {
-    if (domains.length >= 2) {
+    if (domains.length >= FLEET_ROLLUP_MIN_SITES) {
       findings.push(finding('fleet-wide-form-provider', 'medium', domains,
         `Form/booking provider ${provider} declared in CSP on ${domains.length} sites`,
         `Shared ${provider} integration across: ${domains.join(', ')}`));
@@ -882,7 +898,7 @@ export function computeCorrelation(
     if (!twitterSiteMap[handle].includes(r.domain)) twitterSiteMap[handle].push(r.domain);
   }
   for (const [handle, domains] of Object.entries(twitterSiteMap)) {
-    if (domains.length >= 2) {
+    if (domains.length >= FLEET_ROLLUP_MIN_SITES) {
       findings.push(finding('fleet-wide-twitter-site', 'medium', domains,
         `twitter:site ${handle} shared across ${domains.length} sites`,
         `Same Twitter/X account: ${domains.join(', ')}`));
@@ -985,6 +1001,34 @@ export function computeCorrelation(
       findings.push(finding('shared-contact-email', 'high', unique,
         `${unique.length} sites expose contact email ${addr}`,
         `Same contact email = same operator/admin: ${unique.join(', ')}`));
+    }
+
+    // A profile URL or social handle exposed by 2+ sites (security.txt Contact URL,
+    // JSON-LD sameAs, twitter:site / twitter:creator). Not restated when every exposing
+    // site already gets the pairwise finding for the same value: sameAs on all of them
+    // (shared-jsonld-sameas), or one identical twitter:site on all of them (shared-twitter-site).
+    const profileMap = new Map<string, { kind: 'profile' | 'handle'; value: string; sites: Map<string, Set<string>> }>();
+    for (const r of results) {
+      for (const id of r.exposedIdentifiers ?? []) {
+        if (id.kind !== 'profile' && id.kind !== 'handle') continue;
+        const key = `${id.kind}\t${id.value}`;
+        const entry = profileMap.get(key) ?? profileMap.set(key, { kind: id.kind, value: id.value, sites: new Map() }).get(key)!;
+        (entry.sites.get(r.domain) ?? entry.sites.set(r.domain, new Set()).get(r.domain)!).add(id.source);
+      }
+    }
+    const resultOf = new Map(results.map((r) => [r.domain, r]));
+    for (const { kind, value, sites } of profileMap.values()) {
+      if (sites.size < 2) continue;
+      const domains = [...sites.keys()];
+      const rawSite = domains.map((d) => resultOf.get(d)?.html?.twitterCards?.['twitter:site']);
+      const covered = kind === 'profile'
+        ? domains.every((d) => sites.get(d)!.has('JSON-LD sameAs'))
+        : domains.every((d) => sites.get(d)!.has('twitter:site')) && rawSite.every((v) => v === rawSite[0]);
+      if (covered) continue;
+      const sources = [...new Set(domains.flatMap((d) => [...sites.get(d)!]))].sort();
+      findings.push(finding('shared-profile', 'high', domains,
+        `${domains.length} sites expose ${kind} ${value}`,
+        `Same ${kind === 'profile' ? 'profile URL' : 'social handle'} = same person or operator: ${domains.join(', ')} (${sources.join(', ')})`));
     }
   }
 

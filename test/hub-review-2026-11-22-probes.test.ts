@@ -49,7 +49,7 @@ async function closedPort(): Promise<string> {
   return `127.0.0.1:${port}`;
 }
 
-function siteWithSecurityTxt(status: number | 'hang', body = 'Contact: mailto:security@example.com\n') {
+function siteWithSecurityTxt(status: number | 'hang', body = 'Contact: mailto:security@example.com\nExpires: 2099-01-01T00:00:00.000Z\n') {
   return httpServer((path, res) => {
     if (path === '/.well-known/security.txt') {
       if (status === 'hang') return; // never answers → client timeout

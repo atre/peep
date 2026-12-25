@@ -1,8 +1,17 @@
 import { cmdFleet } from './fleet.js';
 import { computeCorrelation, type CorrelationOptions } from '../correlation/matrix.js';
-import { buildReport, formatReportText, formatReportJson } from '../correlation/scoring.js';
+import { existsSync, statSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { buildReport, correlationVerdict, formatReportText, formatReportJson } from '../correlation/scoring.js';
 import type { PeepConfig, OutputFormat, ScanResult } from '../types.js';
-import { c, writeOutputFile } from '../utils.js';
+import { c, resolveScanningConfig, writeOutputFile } from '../utils.js';
+import { UsageError } from '../cli.js';
+
+/** `--out` must point into an existing directory. Checked before the scan, so a mistyped path does not cost a full fleet scan. */
+export function requireOutDir(outFile: string): void {
+  const dir = dirname(resolve(process.cwd(), outFile));
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) throw new UsageError(`--out: no such directory: ${dir}`);
+}
 
 /** Drop results whose final URL lands on another scanned host (e.g. www → apex): same site, not a pair. */
 export function collapseRedirectAliases(results: ScanResult[]): { kept: ScanResult[]; aliases: Array<{ from: string; to: string }> } {
@@ -35,6 +44,7 @@ export async function cmdCorrelate(
 ): Promise<void> {
   const format = (flags.format as OutputFormat) || 'text';
   const outFile = flags.out ? String(flags.out) : null;
+  if (outFile) requireOutDir(outFile);
 
   // If domains passed as CLI args, use those instead of fleet config
   const effectiveConfig = domains.length > 0
@@ -54,10 +64,13 @@ export async function cmdCorrelate(
 
   // Compute correlation
   const corrOpts: CorrelationOptions = { verbose: flags.verbose === true };
-  const { kept, aliases } = collapseRedirectAliases(results);
-  for (const a of aliases) console.error(c('dim', `  ${a.from} → ${a.to} (same site, not correlated)`));
+  // No alias line here: the fleet scan above already printed `<from> → <to> (same site, counted once)`.
+  const { kept } = collapseRedirectAliases(results);
   const { findings, matrix } = computeCorrelation(kept, effectiveConfig.fleet.clusters, corrOpts);
-  const report = buildReport(kept, findings, matrix, { assetsSkipped: flags['skip-assets'] === true });
+  const report = buildReport(kept, findings, matrix, {
+    assetsSkipped: flags['skip-assets'] === true,
+    contentHashSkipped: resolveScanningConfig(flags, effectiveConfig.scanning).hashContent === false,
+  });
 
   if (outFile) {
     // .json → JSON report; any other extension → the human-readable text report
@@ -66,29 +79,15 @@ export async function cmdCorrelate(
     console.error(`\nReport written to ${c('cyan', full)}`); // stderr keeps JSON stdout clean
   }
 
+  const verdict = correlationVerdict(report, config.thresholds.correlationWarning);
   if (format === 'json') {
     console.log(formatReportJson(report));
   } else {
     console.log(formatReportText(report));
-
-    if (report.summary.critical > 0) {
-      console.log(c('red', `\nExit code 2: ${report.summary.critical} critical findings need immediate attention`));
-    } else if (report.score < config.thresholds.correlationWarning) {
-      console.log(c('yellow', `\nExit code 1: Isolation score ${report.score}/100 below warning threshold ${config.thresholds.correlationWarning}`));
-    } else if (report.skipped) {
-      console.log(c('dim', `\n${report.skipped}`));
-    } else {
-      const down = report.unreachable?.length ?? 0;
-      const caveat = down > 0 ? c('yellow', ` (${down} of ${report.domains.length} sites unreachable — content-level correlation not evaluated for them)`) : '';
-      console.log(c('green', `\nFleet isolation score: ${report.score}/100 — looks good`) + caveat);
-    }
+    console.log(c(verdict.tone, `\n${verdict.line}`) + (verdict.caveat ? c('yellow', verdict.caveat) : ''));
   }
 
   // Gate outside the format branch: JSON is what CI consumes, so it must exit
   // non-zero too. Previously `-j` always exited 0, silently passing any gate.
-  if (report.summary.critical > 0) {
-    process.exit(2);
-  } else if (report.score < config.thresholds.correlationWarning) {
-    process.exit(1);
-  }
+  if (verdict.exitCode !== 0) process.exit(verdict.exitCode);
 }

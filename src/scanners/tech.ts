@@ -141,8 +141,8 @@ const SIGNATURES: TechSignature[] = [
       if (twPatterns.test(ctx.html)) {
         // High confidence if many utility classes present
         const utilityCount = (ctx.html.match(/\b(?:flex|grid|bg-|text-|px-|py-|mt-|mb-|rounded-|shadow-|hover:|sm:|md:|lg:|xl:)\w+/g) || []).length;
-        if (utilityCount > 20) return { confidence: 90, evidence: `${utilityCount}+ Tailwind utility classes` };
-        if (utilityCount > 5) return { confidence: 70, evidence: `${utilityCount} Tailwind-like utility classes` };
+        if (utilityCount > 20) return { confidence: 90, evidence: `${utilityCount} Tailwind utility-pattern matches` };
+        if (utilityCount > 5) return { confidence: 70, evidence: `${utilityCount} Tailwind-like utility-pattern matches` };
       }
       return null;
     },

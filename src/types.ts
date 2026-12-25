@@ -23,6 +23,10 @@ export interface DnsResult {
   dmarcOrg?: { domain: string; record: DmarcRecord } | null;
   /** CAA records as `tag value` strings, e.g. `issue letsencrypt.org`. */
   caa?: string[];
+  /** Set when `caa` was found at a parent name, not at the scanned host (RFC 8659 §3
+   *  tree climb, up to the organisational domain) — the name that holds the records.
+   *  Absent when the host has its own CAA, when no CAA was found, and in older JSON. */
+  caaInheritedFrom?: string;
   /** DKIM TXT records found at common selectors (`google._domainkey.<domain>`
    *  etc.) — informational, not exhaustive (a sender's actual selector may not
    *  be in the probed list). Optional: absent in JSON written before 0.2. */
@@ -135,6 +139,9 @@ export interface HtmlResult {
   ogTags: Record<string, string>;
   twitterCards: Record<string, string>;
   canonicalUrl: string | null;
+  /** Every distinct `rel=canonical` href in document order. Set only when the page
+   *  carries two or more different ones (since 0.8.0 — absent otherwise). */
+  canonicalUrls?: string[];
   scriptSources: string[];
   stylesheetSources: string[];
   htmlLang: string | null;
@@ -144,6 +151,9 @@ export interface HtmlResult {
   inlineStyleHashes: string[];
   comments: string[];
   jsonLd: JsonLdData[];
+  /** JSON-LD `<script>` blocks that did not parse as JSON. Set only when > 0
+   *  (since 0.8.0 — absent otherwise). */
+  jsonLdErrors?: number;
   formEndpoints: string[];
   /** Email addresses found via mailto: links or bare text in the page — capped at 20. */
   emails: string[];
@@ -171,6 +181,9 @@ export interface AssetResult {
   fontFamilies: string[];
   fontSources: string[];
   imageCount: number;
+  /** How many of `imageCount` are inline `<svg>` elements (icons), not image files.
+   *  Optional: absent in JSON written before this field existed. */
+  inlineSvgCount?: number;
   ogImages: string[];
 }
 
@@ -198,6 +211,9 @@ export interface RobotsResult {
    *  2xx), `absent` (answered 404/410 or an HTML page) or `unknown` (the fetch
    *  failed). Present since 0.6.1 — derive from `sitemapUrls`/`fetchFailed` in older JSON. */
   sitemapState?: 'present' | 'absent' | 'unknown' | 'unverified';
+  /** The sitemap URL `--pages all` read its routes from (rebased onto the target
+   *  for a local scan). Absent when `--pages all` did not run or read none (since 0.8.0). */
+  sitemapReadUrl?: string;
 }
 
 export interface HumansTxtSummary {
@@ -430,6 +446,10 @@ export interface PageAudit {
   redirectStatus?: number;
   /** URL the audited document finally came from, when the route redirected. Absent otherwise. */
   redirectedTo?: string;
+  /** Media type of a route that answered 2xx with something other than an HTML
+   *  page (`application/xml`, `image/jpeg` …): it is listed, not SEO-audited —
+   *  `seoScore` stays null and `seoIssues` empty. Absent on an audited page (since 0.8.0). */
+  notAudited?: string;
 }
 
 // ── Correlation ──
@@ -457,7 +477,11 @@ export interface CorrelationReport {
   skipped?: string;
   /** True when the scan ran with `--skip-assets`: favicon, CSS/JS and font signals were not compared. Omitted otherwise. */
   assetsSkipped?: boolean;
-  score: number;
+  /** True when CSS/JS content was not hashed (`--skip-content-hash`, or `scanning.hashContent: false`): the site's own CSS/JS were compared by path only. Omitted otherwise. */
+  contentHashSkipped?: boolean;
+  /** Isolation score 0-100; null when correlation was not evaluated (see `skipped`). */
+  score: number | null;
+  /** Pairwise similarity; an empty object when correlation was not evaluated. */
   matrix: Record<string, Record<string, number>>;
   summary: { critical: number; high: number; medium: number; low: number };
 }
@@ -541,7 +565,7 @@ export interface DiffReport {
   /** How many semantic fields buildDiff actually compared, and which volatile
    *  fields (timestamps, timing, per-build hashes) it deliberately ignored —
    *  so "0 change(s)" reads as "compared and clean", not "compared nothing". */
-  compared?: { fields: number; ignored: string[]; skipped?: string[] };
+  compared?: { fields: number; ignored: string[]; skipped?: string[]; groups?: string[]; notCompared?: string[] };
 }
 
 // ── Check ──

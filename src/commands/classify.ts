@@ -2,8 +2,28 @@ import { scanDomain } from '../scanners/index.js';
 import { mapConcurrent } from '../concurrency.js';
 import type { PeepConfig, OutputFormat } from '../types.js';
 import { c, severityColor, getCluster, writeOutputFile, isAdultCluster, describeHttpStatus, isErrorStatus } from '../utils.js';
-import { collapseRedirectAliases } from './correlate.js';
+import { collapseRedirectAliases, requireOutDir } from './correlate.js';
 import { EXIT_USAGE } from '../cli.js';
+
+/** True when a site's content breaks its cluster's class. With clusters configured, a site in no
+ *  cluster counts as clean — the rule of `computeCorrelation`: the half-configured site is where an
+ *  adult leak goes unseen. With no cluster configured at all, nothing is checked. */
+export function isClusterViolation(cluster: string | null, isAdult: boolean, clustersConfigured: boolean): boolean {
+  return clustersConfigured && !isAdultCluster(cluster) && isAdult;
+}
+
+/** The closing line of `classify` text output. */
+export function classifyVerdictLine(violations: number, clustersConfigured: boolean): string {
+  if (!clustersConfigured) return 'No clusters configured — violation check not run';
+  return violations > 0
+    ? `${violations} violation(s): adult content detected on clean-cluster sites`
+    : 'No cross-cluster violations detected';
+}
+
+/** What stands in brackets after CLEAN / ADULT: the number, what it measures and the threshold it is judged against. */
+export function classifyScoreLabel(adultScore: number, threshold: number): string {
+  return `adult score ${adultScore}, threshold ${threshold}`;
+}
 
 export async function cmdClassify(
   domains: string[],
@@ -18,6 +38,8 @@ export async function cmdClassify(
     console.error('No domains specified. Pass domains as arguments or configure .peeprc');
     process.exit(EXIT_USAGE);
   }
+  if (outFile) requireOutDir(outFile);
+  const clustersConfigured = Object.keys(config.fleet.clusters).length > 0;
 
   if (format === 'text') {
     console.log(`\nClassifying ${c('cyan', String(targetDomains.length))} domain(s)...\n`);
@@ -26,6 +48,7 @@ export async function cmdClassify(
   const results = await mapConcurrent(targetDomains, config.scanning.concurrency, async (domain) => {
     return scanDomain(domain, {
       config: config.scanning,
+      adultScoreThreshold: config.thresholds.adultScore,
       skipWhois: true,
       skipAssets: true,
       only: ['http', 'content', 'analytics'],
@@ -63,10 +86,7 @@ export async function cmdClassify(
   // Violation count is needed for the exit code in every format, so compute it
   // before the JSON early-return — `-j` used to always exit 0, silently
   // passing any CI gate built on `peep classify`.
-  const violationDomains = output.filter((o) => {
-    const cluster = o.cluster;
-    return cluster != null && !isAdultCluster(cluster) && o.isAdult;
-  });
+  const violationDomains = output.filter((o) => isClusterViolation(o.cluster, o.isAdult, clustersConfigured));
 
   if (format === 'json') {
     console.log(JSON.stringify(output, null, 2));
@@ -89,13 +109,13 @@ export async function cmdClassify(
     }
 
     const cluster = getCluster(r.domain, config.fleet.clusters);
-    const isCleanCluster = cluster && !isAdultCluster(cluster);
+    const isCleanCluster = clustersConfigured && !isAdultCluster(cluster);
     const label = cls.isAdult ? c('red', 'ADULT') : c('green', 'CLEAN');
-    const scoreStr = `score: ${cls.adultScore}`;
-    const clusterStr = cluster ? c('gray', `[${cluster}]`) : '';
+    const scoreStr = classifyScoreLabel(cls.adultScore, config.thresholds.adultScore);
+    const clusterStr = cluster ? c('gray', `[${cluster}]`) : clustersConfigured ? c('gray', '[unclustered]') : '';
 
-    // Flag violations: adult content on clean cluster
-    const violation = isCleanCluster && cls.isAdult;
+    // Flag violations: adult content on a clean-class site (a site in no cluster counts as clean)
+    const violation = isClusterViolation(cluster, cls.isAdult, clustersConfigured);
     const sameSiteAs = aliasOf.get(r.domain);
     if (sameSiteAs !== undefined && !violation) {
       // One site, one verdict. A violation is never folded.
@@ -132,11 +152,12 @@ export async function cmdClassify(
   }
 
   console.log('');
+  const verdictLine = classifyVerdictLine(violations, clustersConfigured);
   if (violations > 0) {
-    console.log(c('red', `${violations} violation(s): adult content detected on clean-cluster sites`));
+    console.log(c('red', verdictLine));
     process.exit(2);
   } else {
-    console.log(c('green', 'No cross-cluster violations detected'));
+    console.log(c(clustersConfigured ? 'green' : 'yellow', verdictLine));
   }
 }
 

@@ -59,7 +59,7 @@ export function hopsWithoutHsts(result: Pick<ScanResult, 'domain' | 'http'>): Ht
       return u.protocol === 'https:' ? u.hostname.toLowerCase() : null;
     } catch { return null; }
   };
-  const bare = (h: string): string => h.replace(/^\[|\]$/g, '').replace(/^www\./, '');
+  const bare = (h: string): string => h.replace(/^\[|\]$/g, '').replace(/\.$/, '').replace(/^www\./, '');
   let target: string;
   try { target = bare(new URL(`http://${result.domain}`).hostname.toLowerCase()); } catch { return []; }
   if (HSTS_PRELOADED_TLDS.has(target.slice(target.lastIndexOf('.') + 1))) return [];
@@ -86,6 +86,15 @@ export function hstsHopNote(result: Pick<ScanResult, 'domain' | 'http'>): string
     : `redirect hops ${list} send no Strict-Transport-Security`;
 }
 
+/** Rollup key of one deploy-gate failure: `classifyCheckFailure` (src/utils.ts), plus
+ *  short stable names for the gate failures added in 0.8.0, whose wording carries
+ *  a variable part (which crawler, which field). */
+export function gateFailureKey(failure: string): { route: string | null; name: string } {
+  if (failure.startsWith('robots.txt blocks ')) return { route: null, name: 'robots.txt blocks crawlers' };
+  if (failure.startsWith('security.txt invalid')) return { route: null, name: 'security.txt invalid' };
+  return classifyCheckFailure(failure);
+}
+
 /**
  * Deploy-gate failures (`peep check` / `fleet`) as crit `check:<domain>/<rule>` findings,
  * one per failure — with one narrow exception: a `Critical scanner error [<scanner>]`
@@ -94,18 +103,28 @@ export function hstsHopNote(result: Pick<ScanResult, 'domain' | 'http'>): string
  * not two; the gate verdict and `failures[]` are unchanged. Every caller that
  * attaches gate findings goes through here, so the rule lives in one place.
  */
-export function checkFindings(result: Pick<ScanResult, 'domain' | 'url' | 'findings'>, failures: string[]): Finding[] {
+export function checkFindings(result: Pick<ScanResult, 'domain' | 'url' | 'findings'>, failures: string[], gateFlags = ''): Finding[] {
   const existing = new Set((result.findings ?? []).map((f) => f.id));
+  // Ids are unique within one call: a failure repeated word for word is one finding,
+  // a different failure that maps to a used id gets `-2`, `-3`, … appended.
+  const titleById = new Map<string, string>();
   return failures.flatMap((f) => {
     const scanner = /^Critical scanner error \[(\w+)\]:/.exec(f)?.[1];
     if (scanner && existing.has(`scan:${result.domain}/${scanner}`)) return [];
-    const { route, name } = classifyCheckFailure(f);
+    const { route, name } = gateFailureKey(f);
+    const base = `check:${result.domain}/${slug(route ? `${name} ${route}` : name)}`;
+    let id = base;
+    for (let n = 2; titleById.has(id); n++) {
+      if (titleById.get(id) === f) return [];
+      id = `${base}-${n}`;
+    }
+    titleById.set(id, f);
     return [{
-      id: `check:${result.domain}/${slug(route ? `${name} ${route}` : name)}`,
+      id,
       scope: 'site' as const,
       severity: 'crit' as const,
       title: f,
-      hint: `peep check ${hintTarget(result)}`,
+      hint: `peep check ${hintTarget(result)}${gateFlags ? ` ${gateFlags}` : ''}`,
     }];
   });
 }
@@ -228,6 +247,8 @@ export function toFindings(result: ScanResult): Finding[] {
 
   for (const p of gate ? [] : (result.pageAudits ?? [])) {
     if (!p.ok) continue;
+    // A "/" in --pages repeats the root: its checks are listed above without the @route suffix.
+    if (p.route === '/' && result.seo) continue;
     for (const ch of p.seoIssues ?? []) {
       const severity = seoSeverityFor(ch.name, ch.rating);
       if (!severity) continue;

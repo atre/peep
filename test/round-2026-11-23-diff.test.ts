@@ -96,7 +96,7 @@ test('JSON-LD sameAs: a profile URL dropped and one added are both reported', ()
   assert.ok(d.includes('a.example: removed JSON-LD sameAs: https://code.example/u'), JSON.stringify(d));
   assert.equal(d.filter((x) => x.includes('JSON-LD')).length, 3, 'the unchanged profile and the unchanged type are not listed');
   assert.equal(typeOf(r, 'a.example: new JSON-LD sameAs: https://video.example/u'), 'opsec_change');
-  assert.equal(r.summary.changed, 3);
+  assert.deepEqual(r.summary, { added: 1, removed: 2, changed: 0 });
 });
 
 test('JSON-LD type: a changed @type is one new and one removed type', () => {
@@ -183,7 +183,8 @@ test('identical snapshots diff clean, and compared.fields counts each new field 
   const bare = diff(scan(), scan());
   // The root title (compared since 0.6.1) plus twelve new fields: canonical, JSON-LD type, JSON-LD sameAs,
   // exposed email, form endpoint, exposed identifier, favicon hash, CAA, DNSSEC, WHOIS registrant, TLS issuer, TLS SAN.
-  assert.equal(r.compared!.fields - bare.compared!.fields, 13);
+  // 0.8.0 compares 18 more fields of these sections (html 6, dns 5, whois 3, assets 4): 13 + 18 = 31.
+  assert.equal(r.compared!.fields - bare.compared!.fields, 31);
   assert.deepEqual(skippedOf(r), []);
 });
 
@@ -238,7 +239,7 @@ test('peep diff text (fleet envelope vs report file): an OPSEC change is listed 
     correlation: { timestamp: 't', domains: [D], findings: [], score: 100, matrix: {}, summary: { critical: 0, high: 0, medium: 0, low: 0 } },
   };
   const out = await runDiff(a, b);
-  assert.match(out, /1 change\(s\): \+0 added, -0 removed, ~1 changed/);
+  assert.match(out, /1 change\(s\): \+0 added, -1 removed, ~0 changed/);
   assert.match(out, /Other Changes \(1\)/);
   assert.ok(out.includes('a.example: removed JSON-LD sameAs: https://social.example/u2'), out);
 });

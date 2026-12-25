@@ -9,9 +9,9 @@ import { scanAssets } from './assets.js';
 import { scanRobotsDetailed } from './robots.js';
 import { scanContent } from './content.js';
 import { scanSecurity, annotateHostDefaults } from './security.js';
-import { scanSeo } from './seo.js';
+import { scanSeo, pagePathKey } from './seo.js';
 import { scanTech } from './tech.js';
-import type { ScanResult, ScanningConfig, RobotsResult, PageAudit, HreflangAlternate, AnalyticsResult } from '../types.js';
+import type { ScanResult, ScanningConfig, RobotsResult, PageAudit, HreflangAlternate, AnalyticsResult, HtmlResult } from '../types.js';
 import { collectExposedIdentifiers, EXPLICIT_HTTP_TARGET_SKIP_REASON, IP_LITERAL_SKIP_REASON, isIpLiteralDomain, isLocalTarget, rebaseToTarget, origin, DEFAULT_PAGES_LIMIT, routeMatchesGlob } from '../utils.js';
 import { mapConcurrent } from '../concurrency.js';
 import { toFindings } from '../findings.js';
@@ -31,9 +31,10 @@ export interface ScanOptions {
   /** Cap for allPages routes; default DEFAULT_PAGES_LIMIT. */
   pagesLimit?: number;
   expectHreflang?: Array<{ glob: string; value: 'none' }>;
-  /** Keep `result.http` even when `--only` did not select http (the deploy gate
-   *  needs the root status). Scoring still sees the http result only when http
-   *  was selected, so no SEO score changes. */
+  /** The deploy gate: fetch the root whatever `--only` selected, keep `result.http`
+   *  (the root status) and judge `isNoindex` from the X-Robots-Tag header and the
+   *  robots meta. No other scanner result appears, and scoring still sees the http
+   *  result only when http was selected, so no SEO score changes. */
   retainHttp?: boolean;
 }
 
@@ -55,6 +56,12 @@ export const SELECTABLE_SCANNERS: string[] = [...KNOWN_SCANNERS, ...Object.keys(
 function containsNoindex(value: string | null | undefined): boolean {
   if (!value) return false;
   return /noindex/i.test(value);
+}
+
+/** Hostname of an absolute URL; undefined for a relative, missing or unparsable one. */
+function hostOf(url: string | null | undefined): string | undefined {
+  if (!url) return undefined;
+  try { return new URL(url).hostname; } catch { return undefined; }
 }
 
 export function validateScannerNames(names: string[]): string[] {
@@ -125,6 +132,8 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   // even when 'http' isn't in --only
   let httpHeaders: Record<string, string> | null = null;
   let xRobotsTag: string | null = null;
+  // Final URL of the root response: the canonical and hreflang self-reference are judged against it.
+  let finalUrl: string | null = null;
   const phase1: Promise<void>[] = [];
 
   if (should('dns')) {
@@ -135,7 +144,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
     );
   }
 
-  const needsHttp = should('http') || should('html') || should('analytics') || should('assets') || should('content') || should('security') || should('tech');
+  const needsHttp = opts.retainHttp === true || should('http') || should('html') || should('analytics') || should('assets') || should('content') || should('security') || should('tech');
   // Set when the http scan failed by timing out; read after phase 1 (TLS runs in parallel).
   const httpTimeout: { error: HttpTimeoutError | null } = { error: null };
   if (needsHttp) {
@@ -145,6 +154,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
           if (should('http') || opts.retainHttp) result.http = httpResult;
           httpHeaders = httpResult.headers;
           xRobotsTag = httpResult.xRobotsTag;
+          finalUrl = httpResult.finalUrl;
           htmlBody = body;
         })
         .catch((e) => {
@@ -250,6 +260,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
       result.security = scanSecurity(httpHeaders, {
         // undefined = not judged: robots scanner didn't run, or the fetch failed.
         hasSecurityTxt: result.robots != null && !securityTxtProbe.unknown ? result.robots.securityTxt != null : undefined,
+        securityTxt: result.robots?.securityTxtSummary ?? null,
         commentCount: result.html?.comments.length ?? 0,
         scriptSources: result.html?.scriptSources ?? [],
         domain,
@@ -259,7 +270,13 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   }
 
   // Compute isNoindex from HTML meta robots + X-Robots-Tag header (needed by SEO scoring below)
-  result.isNoindex = containsNoindex(result.html?.metaRobots) || containsNoindex(xRobotsTag);
+  // The deploy gate (retainHttp) judges the index state whatever --only selected:
+  // read the robots meta from the fetched body without reporting an html result.
+  let gateMetaRobots: string | null = null;
+  if (opts.retainHttp && !result.html && htmlBody) {
+    try { gateMetaRobots = scanHtml(htmlBody).metaRobots; } catch { /* an html scanner error is reported only when html was selected */ }
+  }
+  result.isNoindex = containsNoindex(result.html?.metaRobots ?? gateMetaRobots) || containsNoindex(xRobotsTag);
 
   // SEO scoring (uses html + robots results, no extra network requests)
   if (result.html || result.robots) {
@@ -269,6 +286,10 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
         html: result.html,
         robots: result.robots,
         hasHreflang,
+        hreflang: htmlBody ? extractHreflang(htmlBody) : undefined,
+        pageUrl: finalUrl ?? undefined,
+        // A local / preview target names the production host in its canonical: no host to compare on the root.
+        canonicalHost: isLocalTarget(domain, opts.config.scheme) ? undefined : hostOf(finalUrl),
         // Only a user-selected http scan feeds the HTTPS check: a status kept for
         // the gate (retainHttp) must not change the score --min-seo judges.
         statusCode: should('http') ? result.http?.statusCode : undefined,
@@ -323,7 +344,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   // also merged into correlation, same as the sitemap crawl above.
   // --pages all: every HTML page the sitemap lists, audited exactly like explicit
   // routes. No sitemap (or robots scanner not run) → root-only, recorded in errors.
-  let pageRoutes = opts.pageRoutes ?? [];
+  let pageRoutes = [...new Set(opts.pageRoutes ?? [])];
   if (opts.allPages) {
     if (!result.robots) {
       result.errors.push({ scanner: 'pages', error: '--pages all needs the robots scanner for sitemap discovery — include robots in --only' });
@@ -332,6 +353,17 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
       const limit = opts.pagesLimit ?? DEFAULT_PAGES_LIMIT;
       const sitemapInfo: SitemapFetchInfo = {};
       const urls = sitemapUrl ? await collectSitemapPageUrls(sitemapUrl, domain, limit, opts.config, sitemapInfo) : [];
+      if (sitemapInfo.fetched === true && sitemapInfo.fetchedUrl) {
+        // The Sitemap row must agree with what was just read: a sitemap named on
+        // another host is "not verified" for the robots scanner, and --pages all read it.
+        result.robots.sitemapReadUrl = sitemapInfo.fetchedUrl;
+        if (result.robots.sitemapState === 'unverified') {
+          result.robots.sitemapState = 'present';
+          robotsUnknown.sitemapState = 'found';
+          const sitemapCheck = result.seo?.checks.find((ch) => ch.name === 'Sitemap');
+          if (sitemapCheck) sitemapCheck.detail = `${sitemapInfo.fetchedUrl} (read for --pages all)`;
+        }
+      }
       if (urls.length === 0) {
         result.errors.push({ scanner: 'pages', error: pagesAllEmptyNote(sitemapInfo.fetchedUrl ?? sitemapUrl ?? `${origin(domain, opts.config.scheme)}/sitemap.xml`, sitemapInfo.fetched === true) });
       }
@@ -341,7 +373,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   if (pageRoutes.length) {
     try {
       const siteHreflang = [...new Set((htmlBody ? extractHreflang(htmlBody) : []).map((h) => h.lang))];
-      const { audits, analytics: pageAnalytics } = await auditPages(domain, pageRoutes, result.robots, opts.config, result.analytics != null, siteHreflang, opts.expectHreflang ?? [], robotsUnknown);
+      const { audits, analytics: pageAnalytics } = await auditPages(domain, pageRoutes, result.robots, opts.config, result.analytics != null, siteHreflang, opts.expectHreflang ?? [], robotsUnknown, htmlBody && finalUrl ? { url: finalUrl, alternates: extractHreflang(htmlBody) } : null, isLocalTarget(domain, opts.config.scheme), hostOf(result.html?.canonicalUrl));
       result.pageAudits = audits;
       if (result.analytics) for (const a of pageAnalytics) mergeAnalytics(result.analytics, a);
       if (result.html) {
@@ -402,8 +434,16 @@ async function auditPages(
   siteHreflang: string[] = [],
   expectHreflang: Array<{ glob: string; value: 'none' }> = [],
   robotsUnknown: { robotsTxtUnknown: boolean; sitemapUnknown: boolean; sitemapState?: 'found' | 'absent' | 'unknown' | 'unverified' } = { robotsTxtUnknown: false, sitemapUnknown: false },
+  /** The root page (final URL + its hreflang alternates): a lister for the one-way check, never scored here. */
+  root: { url: string; alternates: HreflangAlternate[] } | null = null,
+  /** Local / preview target: a page's canonical is expected on the host the root's canonical names. */
+  localTarget = false,
+  rootCanonicalHost?: string,
 ): Promise<{ audits: PageAudit[]; analytics: AnalyticsResult[] }> {
   const analytics: AnalyticsResult[] = [];
+  // Phase 1 fetches every route; scoring waits until all pages are in, because a
+  // one-way hreflang link only shows across pages.
+  const fetched = new Map<PageAudit, { html: string; pageHtml: HtmlResult; xRobotsTag: string | null; finalUrl: string; status: number }>();
   const audits = await mapConcurrent(routes, PAGE_AUDIT_CONCURRENCY, async (route) => {
     const url = resolvePageUrl(domain, route, config.scheme);
     const audit: PageAudit = {
@@ -433,40 +473,73 @@ async function auditPages(
       audit.ok = resp.ok;
       if (!resp.ok) return audit;
 
+      // A route that is not an HTML page (a sitemap, a feed, an image) is listed,
+      // never scored as a page with every tag missing. The declared type decides,
+      // unless the body is an HTML document all the same.
+      const mediaType = (resp.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+      const declaredHtml = mediaType === '' || mediaType === 'text/html' || mediaType === 'application/xhtml+xml';
+      if (!declaredHtml && /^(?:image|audio|video|font)\//.test(mediaType)) {
+        audit.notAudited = mediaType;
+        try { await resp.body?.cancel(); } catch { /* nothing to release */ }
+        return audit;
+      }
       const html = await readCapped(resp);
-      const xRobotsTag = resp.headers.get('x-robots-tag');
-      const pageHtml = scanHtml(html);
-      const isNoindex = containsNoindex(pageHtml.metaRobots) || containsNoindex(xRobotsTag);
-      const seo = scanSeo({
-        html: pageHtml,
-        robots,
-        hasHreflang: /<link[^>]+hreflang\s*=/i.test(html),
-        siteHreflang,
-        statusCode: resp.status,
-        finalScheme: (resp.url || url).startsWith('http://') ? 'http' : 'https',
-        htmlScanned: true,
-        robotsScanned: robots != null,
-        ...robotsUnknown,
-        noindex: isNoindex,
-        hreflangExpectedNone: expectHreflang.some((e) => routeMatchesGlob(route, e.glob)),
-        route,
-      });
-
-      audit.title = pageHtml.title;
-      audit.htmlLang = pageHtml.htmlLang;
-      audit.canonicalUrl = pageHtml.canonicalUrl;
-      audit.isNoindex = isNoindex;
+      if (!declaredHtml && !/^\s*(?:<!doctype html|<html[\s>])/i.test(html)) {
+        audit.notAudited = mediaType;
+        return audit;
+      }
       audit.hreflang = extractHreflang(html);
-      audit.seoScore = seo.score;
-      audit.seoEvaluated = seo.evaluated;
-      audit.seoIssues = seo.checks.filter((ch) => ch.rating !== 'good');
-      audit.formEndpoints = pageHtml.formEndpoints;
-      if (wantAnalytics) analytics.push(scanAnalytics(html));
+      fetched.set(audit, { html, pageHtml: scanHtml(html), xRobotsTag: resp.headers.get('x-robots-tag'), finalUrl: resp.url || url, status: resp.status });
     } catch {
       // Individual route fetch failed — return the shell with ok=false.
     }
     return audit;
   });
+
+  // Phase 2: score each fetched page. `listers` = the root page plus every audited
+  // page with its own alternates; a page one of them lists, which has no alternate
+  // back to that lister, has a one-way hreflang link.
+  const listers = [
+    ...(root ? [{ label: '/', url: root.url, alternates: root.alternates }] : []),
+    ...[...fetched].map(([a, f]) => ({ label: a.route, url: f.finalUrl, alternates: a.hreflang })),
+  ];
+  for (const [audit, f] of fetched) {
+    const self = pagePathKey(f.finalUrl);
+    const oneWay = [...new Set(listers
+      .filter((l) => pagePathKey(l.url) !== self
+        && l.alternates.some((h) => pagePathKey(h.href, l.url) === self)
+        && !audit.hreflang.some((h) => pagePathKey(h.href, f.finalUrl) === pagePathKey(l.url)))
+      .map((l) => l.label))];
+    const isNoindex = containsNoindex(f.pageHtml.metaRobots) || containsNoindex(f.xRobotsTag);
+    const seo = scanSeo({
+      html: f.pageHtml,
+      robots,
+      hasHreflang: /<link[^>]+hreflang\s*=/i.test(f.html),
+      hreflang: audit.hreflang,
+      hreflangOneWay: oneWay,
+      pageUrl: f.finalUrl,
+      canonicalHost: localTarget ? rootCanonicalHost : hostOf(f.finalUrl),
+      siteHreflang,
+      statusCode: f.status,
+      finalScheme: f.finalUrl.startsWith('http://') ? 'http' : 'https',
+      htmlScanned: true,
+      robotsScanned: robots != null,
+      ...robotsUnknown,
+      noindex: isNoindex,
+      hreflangExpectedNone: expectHreflang.some((e) => routeMatchesGlob(audit.route, e.glob)),
+      route: audit.route,
+    });
+
+    audit.title = f.pageHtml.title;
+    audit.htmlLang = f.pageHtml.htmlLang;
+    audit.canonicalUrl = f.pageHtml.canonicalUrl;
+    audit.isNoindex = isNoindex;
+    audit.seoScore = seo.score;
+    audit.seoEvaluated = seo.evaluated;
+    audit.seoIssues = seo.checks.filter((ch) => ch.rating !== 'good');
+    audit.formEndpoints = f.pageHtml.formEndpoints;
+    if (wantAnalytics) analytics.push(scanAnalytics(f.html));
+  }
   return { audits, analytics };
 }
 

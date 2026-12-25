@@ -2,7 +2,13 @@ export class Semaphore {
   private queue: Array<() => void> = [];
   private running = 0;
 
-  constructor(private readonly max: number) {}
+  constructor(private readonly max: number) {
+    // A cap below 1 grants nothing: every acquire() would wait forever and the
+    // run would end with nothing scanned and exit 0.
+    if (!Number.isInteger(max) || max < 1) {
+      throw new RangeError(`concurrency must be an integer of 1 or more (got ${max})`);
+    }
+  }
 
   async acquire(): Promise<void> {
     if (this.running < this.max) {

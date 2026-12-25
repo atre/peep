@@ -2,7 +2,9 @@
 
 import { parseArgs, printHelp, printVersion, commandHelp, validateCommandFlags, exitCodeFor, EXIT_USAGE } from './cli.js';
 import { loadConfig, requireConfigFile } from './config.js';
+import { configAdoptionNote } from './config.js';
 import { loadFleetFile, adoptFleetPages } from './fleet-config.js';
+import { requireFleetFile } from './fleet-config.js';
 import { cmdScan } from './commands/scan.js';
 import { cmdFleet } from './commands/fleet.js';
 import { cmdCorrelate } from './commands/correlate.js';
@@ -13,12 +15,20 @@ import { cmdCheck } from './commands/check.js';
 import { normalizeDomain, strippedPath, allExplicitHttp } from './utils.js';
 import { installDnsOverride } from './resolver.js';
 
+import { validateClusterFlag } from './cli.js';
+import { SELECTABLE_SCANNERS } from './scanners/index.js';
+
 async function main(): Promise<void> {
   const { command, domains, flags } = parseArgs(process.argv);
-  validateCommandFlags(command, flags);
+  validateCommandFlags(command, flags, { positionals: domains, scanners: SELECTABLE_SCANNERS });
   if (flags.config !== undefined) requireConfigFile(flags.config);
+  if (flags.fleet !== undefined) requireFleetFile(flags.fleet);
   const fleetFile = loadFleetFile(flags.fleet ? String(flags.fleet) : undefined);
   const config = loadConfig(flags.config ? String(flags.config) : undefined, fleetFile);
+  validateClusterFlag(flags, Object.keys(config.fleet.clusters ?? {}));
+  // Say which implicit config file the run adopted, as the fleet.yaml pages note does.
+  const configNote = configAdoptionNote(command, flags);
+  if (configNote) console.error(configNote);
 
   // fleet.yaml `pages` becomes the default --pages routes for the commands that
   // read --pages, and the run says so on stderr — --pages always wins. `scan`

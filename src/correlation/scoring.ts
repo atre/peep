@@ -5,15 +5,18 @@ export function buildReport(
   results: ScanResult[],
   findings: CorrelationFinding[],
   matrix: Record<string, Record<string, number>>,
-  opts: { assetsSkipped?: boolean } = {},
+  opts: { assetsSkipped?: boolean; contentHashSkipped?: boolean } = {},
 ): CorrelationReport {
   const summary = { critical: 0, high: 0, medium: 0, low: 0 };
   for (const f of findings) {
     summary[f.severity]++;
   }
 
+  // Fewer than two sites: nothing was compared. No score and no matrix, so a
+  // consumer reading `.score` never sees a clean 100 for a run that compared nothing.
+  const skipped = results.length < 2;
   // Overall fleet isolation score (0-100, higher = better isolated)
-  const score = computeIsolationScore(findings, results.length);
+  const score = skipped ? null : computeIsolationScore(findings, results.length);
 
   return {
     timestamp: new Date().toISOString(),
@@ -21,10 +24,46 @@ export function buildReport(
     unreachable: unreachableDomains(results),
     findings,
     score,
-    matrix,
+    matrix: skipped ? {} : matrix,
     summary,
-    ...(results.length < 2 ? { skipped: 'single domain — correlation skipped (need ≥ 2 domains)' } : {}),
+    ...(skipped ? { skipped: 'single domain — correlation skipped (need ≥ 2 domains)' } : {}),
     ...(opts.assetsSkipped ? { assetsSkipped: true } : {}),
+    ...(opts.contentHashSkipped ? { contentHashSkipped: true } : {}),
+  };
+}
+
+/** The isolation score as printed: `94/100`, plus ` (partial)` when asset or content-hash signals were not compared; `n/a` when correlation was skipped. */
+export function scoreLabel(report: CorrelationReport): string {
+  if (report.score === null) return 'n/a';
+  return `${report.score}/100${report.assetsSkipped || report.contentHashSkipped ? ' (partial)' : ''}`;
+}
+
+export interface CorrelationVerdict {
+  exitCode: 0 | 1 | 2;
+  tone: 'red' | 'yellow' | 'dim' | 'green';
+  line: string;
+  /** Appended to a passing line when some sites were unreachable. */
+  caveat?: string;
+}
+
+/** The closing line and exit code of `correlate` and `report`: 2 on a critical finding, 1 below the
+ *  warning threshold, 0 otherwise. A skipped correlation has no score and never fails the threshold. */
+export function correlationVerdict(report: CorrelationReport, warnThreshold: number): CorrelationVerdict {
+  if (report.summary.critical > 0) {
+    return { exitCode: 2, tone: 'red', line: `Exit code 2: ${report.summary.critical} critical findings need immediate attention` };
+  }
+  if (report.score === null) {
+    return { exitCode: 0, tone: 'dim', line: report.skipped ?? 'correlation skipped' };
+  }
+  if (report.score < warnThreshold) {
+    return { exitCode: 1, tone: 'yellow', line: `Exit code 1: Isolation score ${scoreLabel(report)} below warning threshold ${warnThreshold}` };
+  }
+  const down = report.unreachable?.length ?? 0;
+  return {
+    exitCode: 0,
+    tone: 'green',
+    line: `Fleet isolation score: ${scoreLabel(report)} — looks good`,
+    ...(down > 0 ? { caveat: ` (${down} of ${report.domains.length} sites unreachable — content-level correlation not evaluated for them)` } : {}),
   };
 }
 
@@ -195,8 +234,9 @@ export function formatReportText(report: CorrelationReport): string {
   lines.push('='.repeat(50));
   lines.push(`Scan time: ${report.timestamp}`);
   lines.push(`Domains: ${report.domains.length}`);
-  lines.push(report.skipped ? `Isolation score: n/a — ${report.skipped}` : `Isolation score: ${report.score}/100`);
+  lines.push(report.score === null ? `Isolation score: n/a — ${report.skipped ?? 'correlation skipped'}` : `Isolation score: ${scoreLabel(report)}`);
   if (report.assetsSkipped) lines.push('  assets skipped (--skip-assets) — favicon, CSS/JS and font signals not compared');
+  else if (report.contentHashSkipped) lines.push('  content hashes skipped (--skip-content-hash) — CSS/JS compared by path only; a shared path may be identical or different files');
   const unreachable = report.unreachable ?? [];
   if (unreachable.length > 0) {
     // Without this, a fleet where 7 of 10 sites are down reads "93/100 — looks

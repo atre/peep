@@ -113,6 +113,7 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
   const svgTags = html.match(/<svg\b/gi) ?? [];
   const bgImages = html.match(/background(?:-image)?\s*:[^;>"'{}]*url\(/gi) ?? [];
   result.imageCount = imgTags.length + svgTags.length + bgImages.length;
+  result.inlineSvgCount = svgTags.length;
 
   // OG / Twitter card images (meta tag images not counted in imageCount)
   const ogImageSet = new Set<string>();

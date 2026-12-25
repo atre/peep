@@ -15,6 +15,7 @@ export const ANALYTICS_EXTRACTORS: AnalyticsExtractor[] = [
       /['"]G-([A-Z0-9]{6,12})['"]/g,
       /gtag\(['"]config['"],\s*['"]G-([A-Z0-9]{6,12})['"]/g,
       /measurementId['":\s]+['"]G-([A-Z0-9]{6,12})['"]/g,
+      /googletagmanager\.com\/gtag\/js\?[^"'<>\s]*?\bid=G-([A-Z0-9]{6,12})/g,
     ],
     type: 'analytics',
   },

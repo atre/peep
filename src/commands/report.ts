@@ -1,8 +1,8 @@
 import { scanDomain } from '../scanners/index.js';
 import { mapConcurrent } from '../concurrency.js';
 import { computeCorrelation } from '../correlation/matrix.js';
-import { buildReport, formatReportText, formatReportJson } from '../correlation/scoring.js';
-import { collapseRedirectAliases } from './correlate.js';
+import { buildReport, correlationVerdict, formatReportText, formatReportJson } from '../correlation/scoring.js';
+import { collapseRedirectAliases, requireOutDir } from './correlate.js';
 import type { CorrelationReport, PeepConfig, ScanResult } from '../types.js';
 import { c, formatDuration, getCluster, parsePagesFlag, realErrors, writeOutputFile } from '../utils.js';
 import { EXIT_USAGE } from '../cli.js';
@@ -24,6 +24,7 @@ export async function cmdReport(
     console.error('No domains specified. Add domains to .peeprc or pass them as arguments.');
     process.exit(EXIT_USAGE);
   }
+  if (outFile) requireOutDir(outFile);
 
   console.log(`\n${c('bold', 'PEEP Full Fleet Audit')}`);
   console.log(`Scanning ${c('cyan', String(effectiveDomains.length))} domains...\n`);
@@ -65,10 +66,13 @@ export async function cmdReport(
 
   // Correlation
   console.error('Computing correlation...');
+  // No alias line here: the Per-Site Summary below has one `→ <target> (same site)` row per alias.
   const { kept, aliases } = collapseRedirectAliases(results);
-  for (const a of aliases) console.error(c('dim', `  ${a.from} → ${a.to} (same site, not correlated)`));
-  const { findings, matrix } = computeCorrelation(kept, effectiveConfig.fleet.clusters);
-  const report = buildReport(kept, findings, matrix, { assetsSkipped: skipAssets });
+  const { findings, matrix } = computeCorrelation(kept, effectiveConfig.fleet.clusters, { verbose: flags.verbose === true });
+  const report = buildReport(kept, findings, matrix, {
+    assetsSkipped: skipAssets,
+    contentHashSkipped: effectiveConfig.scanning.hashContent === false,
+  });
 
   // Per-site summary
   const summary = perSiteSummaryLines(results, aliases, config.fleet.clusters);
@@ -89,11 +93,11 @@ export async function cmdReport(
     console.log(`\nReport written to ${c('cyan', fullPath)}`);
   }
 
-  // Exit code
-  if (report.summary.critical > 0) {
-    process.exit(2);
-  } else if (report.score < config.thresholds.correlationWarning) {
-    process.exit(1);
+  // Exit code, with the reason `correlate` prints for the same result
+  const verdict = correlationVerdict(report, config.thresholds.correlationWarning);
+  if (verdict.exitCode !== 0) {
+    console.log(c(verdict.tone, `\n${verdict.line}`));
+    process.exit(verdict.exitCode);
   }
 }
 

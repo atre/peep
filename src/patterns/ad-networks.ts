@@ -73,7 +73,7 @@ export const AD_NETWORKS: AdNetworkPattern[] = [
   },
   {
     name: 'Google Ad Manager',
-    patterns: [/securepubads\.g\.doubleclick\.net/i, /googletag/i],
+    patterns: [/securepubads\.g\.doubleclick\.net/i, /googletagservices\.com\/tag\/js\/gpt/i, /googletag\.(?:cmd|pubads|defineSlot)\b/i],
     isAdult: false,
   },
   {

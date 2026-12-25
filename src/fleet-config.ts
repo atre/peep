@@ -1,5 +1,6 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { UsageError } from './cli.js';
 
 /**
  * Shared per-repo fleet config, also read by looksy/texter/trusty — the schema
@@ -13,56 +14,124 @@ export interface FleetFile {
   viewports: string[];
 }
 
-const FLEET_KEYS = new Set<keyof FleetFile>(['domains', 'pages', 'locales', 'viewports']);
+const FLEET_KEY_NAMES = ['domains', 'pages', 'locales', 'viewports'] as const;
+const FLEET_KEYS = new Set<string>(FLEET_KEY_NAMES);
+const KNOWN_KEYS_TEXT = `known: ${FLEET_KEY_NAMES.join(', ')}`;
+
+function stripQuotes(s: string): string {
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function parseInlineList(raw: string): string[] {
+  const inner = raw.trim().replace(/^\[/, '').replace(/\]\s*$/, '');
+  if (!inner.trim()) return [];
+  return inner.split(',').map((s) => stripQuotes(s.trim())).filter(Boolean);
+}
 
 /**
- * Minimal zero-dep YAML subset: top-level `key: [a, b]` flow lists and
- * `key:` + indented `- item` block lists only. No nesting, no anchors, no
- * scalars — anything else on a recognized key's line resets that key.
+ * Minimal zero-dep YAML subset, read the way looksy reads the same file
+ * (`~/git/looksy/src/fleet-config.ts` in the fleet; the shared cases live in
+ * `test/fixtures/fleet-yaml-cases.json`): top-level `key: value` scalars,
+ * `key: [a, b]` inline lists and `key:` + `- item` block lists. A `#` starts a
+ * comment that runs to the line end; matching quotes around a value are
+ * stripped. No nesting, no anchors, no multi-line scalars.
+ *
+ * `unknownKeys` lists every top-level key outside the four known ones, once
+ * each, in file order — their values are ignored and never leak into a list.
  */
-export function parseFleetYaml(text: string): FleetFile {
-  const result: FleetFile = { domains: [], pages: [], locales: [], viewports: [] };
+export function readFleetYaml(text: string): { file: FleetFile; unknownKeys: string[] } {
+  const file: FleetFile = { domains: [], pages: [], locales: [], viewports: [] };
+  const unknownKeys: string[] = [];
   let currentKey: keyof FleetFile | null = null;
 
-  for (const rawLine of text.split(/\r?\n/)) {
-    if (!rawLine.trim()) continue;
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\r$/, '').replace(/#.*$/, '');
+    if (!line.trim()) continue;
 
-    const blockItem = /^\s*-\s*(.+)$/.exec(rawLine);
+    const blockItem = /^\s*-\s*(.+)$/.exec(line);
     if (blockItem && currentKey) {
-      result[currentKey].push(blockItem[1].trim());
+      file[currentKey].push(stripQuotes(blockItem[1].trim()));
       continue;
     }
 
-    const kv = /^(\w+):\s*(.*)$/.exec(rawLine);
-    if (!kv) { currentKey = null; continue; }
+    const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+    if (!kv) continue;
     const [, key, rest] = kv;
-    if (!FLEET_KEYS.has(key as keyof FleetFile)) { currentKey = null; continue; }
+    if (!FLEET_KEYS.has(key)) {
+      currentKey = null;
+      if (!unknownKeys.includes(key)) unknownKeys.push(key);
+      continue;
+    }
     const fleetKey = key as keyof FleetFile;
     const value = rest.trim();
 
-    if (value.startsWith('[') && value.endsWith(']')) {
-      result[fleetKey] = value.slice(1, -1).split(',').map((s) => s.trim()).filter(Boolean);
-      currentKey = null;
-    } else if (value === '') {
+    if (!value) {
       currentKey = fleetKey; // block list follows on subsequent `- item` lines
+      file[fleetKey] = [];
+    } else if (value.startsWith('[')) {
+      file[fleetKey] = parseInlineList(value);
+      currentKey = null;
     } else {
+      file[fleetKey] = [stripQuotes(value)];
       currentKey = null;
     }
   }
 
-  return result;
+  return { file, unknownKeys };
+}
+
+/** The four lists of a fleet.yaml text — see readFleetYaml for the accepted subset. */
+export function parseFleetYaml(text: string): FleetFile {
+  return readFleetYaml(text).file;
 }
 
 /** Load `fleet.yaml` from the given path, or `./fleet.yaml` by default.
- *  Returns null when the file doesn't exist or fails to parse — a missing
- *  fleet file is the common case, not an error. */
+ *  Returns null when the file doesn't exist — a missing fleet file is the
+ *  common case, not an error. A file that cannot be read, or that holds a key
+ *  outside the four known ones, is said on stderr. An explicit `--fleet` path
+ *  is checked first by requireFleetFile. */
 export function loadFleetFile(path?: string): FleetFile | null {
+  const label = path || './fleet.yaml';
   const p = resolve(process.cwd(), path || 'fleet.yaml');
   if (!existsSync(p)) return null;
+  let text: string;
   try {
-    return parseFleetYaml(readFileSync(p, 'utf-8'));
-  } catch {
+    text = readFileSync(p, 'utf-8');
+  } catch (e) {
+    console.error(`Warning: cannot read ${label}: ${(e as Error).message}`);
     return null;
+  }
+  const { file, unknownKeys } = readFleetYaml(text);
+  if (unknownKeys.length > 0) {
+    console.error(`Warning: unknown key(s) in ${label}: ${unknownKeys.join(', ')} — ${KNOWN_KEYS_TEXT}`);
+  }
+  return file;
+}
+
+/**
+ * An explicit `--fleet <path>` must exist, be readable and name at least one
+ * domain — the rule looksy applies to the same file. Without this a typo in
+ * the path or in the `domains:` key leaves the run on its positional domains
+ * (or on "No domains specified") with no word about the fleet file. The
+ * implicit `./fleet.yaml` is not checked here: it is optional.
+ */
+export function requireFleetFile(path: string | boolean): void {
+  if (typeof path !== 'string' || path === '') throw new UsageError('--fleet needs a path');
+  const p = resolve(process.cwd(), path);
+  if (!existsSync(p)) throw new UsageError(`--fleet: no such file: ${path}`);
+  let text: string;
+  try {
+    text = readFileSync(p, 'utf-8');
+  } catch (e) {
+    throw new UsageError(`--fleet: cannot read ${path}: ${(e as Error).message}`);
+  }
+  const { file, unknownKeys } = readFleetYaml(text);
+  if (file.domains.length === 0) {
+    const hint = unknownKeys.length > 0 ? ` (unknown key(s): ${unknownKeys.join(', ')} — ${KNOWN_KEYS_TEXT})` : '';
+    throw new UsageError(`--fleet: ${path} has no domains${hint}`);
   }
 }
 

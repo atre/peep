@@ -22,7 +22,7 @@ peep correlate          # Scan the fleet, score how linkable it is
 - **Grey-red classification** — weighted adult-content scoring with cross-cluster leak detection
 - **Commodity-signal discounting** — "any Cloudflare + Astro site" signals are weighted down, so unrelated brands on the same stack don't read as linked
 - **Deploy gate** — `peep check` returns exit 0/1 for CI, with a `--prelaunch` escape hatch
-- **Snapshot diffing** — `peep diff` tracks new/resolved findings, analytics drift and identity drift (profile URLs, exposed e-mails, form endpoints, favicon, CAA, DNSSEC, TLS issuer, WHOIS registrant) between audits
+- **Snapshot diffing** — `peep diff` tracks new/resolved findings, analytics and verification-token drift, identity drift (profile URLs, exposed e-mails, form endpoints, favicon, CAA, DNSSEC, TLS issuer, WHOIS registrant) and deploy drift (status, redirects, noindex sources, policy headers, DNS records, robots.txt, security.txt) between audits
 - **Derived SEO + security scores** — honest `null` instead of a fabricated 0 when a fetch fails
 - **DNS split-brain detection** — catches stale OS negative-cache entries that make a live domain look dead
 - **Zero runtime dependencies** — Node built-ins and global `fetch` only
@@ -140,32 +140,32 @@ peep check example.com --cluster clean
 |---|---|---|
 | `--format <text\|json>` | `-f` | Output format (default: `text`) |
 | | `-j` | Shorthand for `--format json` |
-| `--out <file>` | `-o` | Write output to file. `scan`/`classify` always write JSON; `correlate`/`report` write JSON for a `.json` path, otherwise the text report (for `report`: the Per-Site Summary, then the correlation report) |
-| `--config <path>` | `-c` | Custom `.peeprc` config path. A path that does not exist or does not parse is a usage error (exit 64) — the run never falls back to the defaults |
-| `--only <scanners>` | | Comma-separated list of scanners to run (also accepts derived `seo`). Works on `scan`, `fleet` and `check`; an explicit `whois` here overrides `scanning.whoisEnabled: false`. Under a partial run the SEO headline is marked `partial — n/12 checks evaluated` |
-| `--skip-whois` | | Skip WHOIS lookups |
-| `--skip-assets` | | Skip asset fetching (favicon/CSS/JS downloads). `correlate` / `report` then print `assets skipped (--skip-assets)` under the isolation score (JSON: `assetsSkipped: true`) |
+| `--out <file>` | `-o` | Write output to file. `scan`/`classify` always write JSON; `correlate`/`report` write JSON for a `.json` path, otherwise the text report (for `report`: the Per-Site Summary, then the correlation report). For `correlate`, `report` and `classify` the directory must exist: a path in a missing directory is a usage error (exit 64) before anything is scanned. |
+| `--config <path>` | `-c` | Custom `.peeprc` config path. A path that does not exist, cannot be read, does not parse, does not hold a JSON object, or holds an unknown key or a value that cannot work (`scanning.concurrency: 0`) is a usage error (exit 64) — the run never falls back to the defaults |
+| `--only <scanners>` | | Comma-separated list of scanners to run (also accepts derived `seo`). Works on `scan`, `fleet`, `correlate`, `report` and `check`; an unknown scanner name is a usage error (exit 64) and empty entries are ignored; an explicit `whois` here overrides `scanning.whoisEnabled: false`. Under a partial run the SEO headline is marked `partial — n/12 checks evaluated`. Since 0.8.0 `check` requests the root page under any `--only` list: its status and its noindex state (header and robots meta) are always judged |
+| `--skip-whois` | | Skip WHOIS lookups. `check` skips them anyway unless `--only` names `whois`; `classify` never runs WHOIS and refuses the flag |
+| `--skip-assets` | | Skip asset fetching (favicon/CSS/JS downloads). `correlate` / `report` then print `assets skipped (--skip-assets)` under the isolation score and the score as `N/100 (partial)` (JSON: `assetsSkipped: true`) |
 | `--hash-content` | | Fetch and hash CSS/JS file content (deeper template fingerprinting; on by default) |
-| `--skip-content-hash` | | Skip CSS/JS content hashing — fingerprint by URL only (overrides the default). Correlation then compares the site's own CSS/JS by path (`shared-js-path` / `shared-css-path`), never as a shared hash |
-| `--pages <n\|routes>` | | Number: fetch top N sitemap pages, following one level of sitemap index (catches form/booking endpoints on subpages). Routes: comma-separated paths (e.g. `/de,/fr`) get a per-page SEO/hreflang audit (score plus the failing checks under each route, also in JSON as `pageAudits[].seoIssues`) — for i18n routes a homepage scan can't reach. Works on `scan`, `report` and `check` (where each route becomes a gate). `all`: every HTML page the sitemap lists (index followed one level), audited like explicit routes, capped at 100 — no sitemap, or one that lists only `/` → root only plus a `pages` entry in `errors[]` naming the sitemap URL that was fetched |
+| `--skip-content-hash` | | Skip CSS/JS content hashing — fingerprint by URL only (overrides the default). Correlation then compares the site's own CSS/JS by path (`shared-js-path` / `shared-css-path`), never as a shared hash; `correlate` prints `content hashes skipped (--skip-content-hash)` under the isolation score and the score as `N/100 (partial)` (JSON: `contentHashSkipped: true`) |
+| `--pages <n\|routes>` | | Number: fetch top N sitemap pages, following one level of sitemap index (catches form/booking endpoints on subpages). Routes: comma-separated paths (e.g. `/de,/fr`) get a per-page SEO/hreflang audit (score plus the failing checks under each route, also in JSON as `pageAudits[].seoIssues`) — for i18n routes a homepage scan can't reach. Works on `scan`, `report` and `check` (where each route becomes a gate). `all`: every HTML page the sitemap lists (index followed one level), audited like explicit routes, capped at 100 — no sitemap, or one that lists only `/` → root only plus a `pages` entry in `errors[]` naming the sitemap URL that was fetched. A route that answers with something other than an HTML page (a sitemap, a feed, an image) is listed as `(<media type>, not audited)` — no score, no findings (`pageAudits[].notAudited`). After `--pages all` the Sitemap row names the sitemap the routes were read from |
 | `--pages-limit <n>` | | Raise the `--pages all` cap (default 100) |
 
 > **`--pages` is per invocation.** `report`, `correlate` and `fleet` without `--pages` correlate homepage markup only — an identifier that lives on a subpage (a form or booking id on `/contact`) is never compared across domains, even if an earlier `scan --pages` saw it. Pass it to them too: `peep report --pages 5`.
-| | `-v` | Verbose output — `check`: one line per security check below *good* that costs points (informational rows such as the CORS default are left out); `fleet`: per-domain gate failures; `correlate`/`report`: hash values in findings |
-| | `-q` | Quiet output (suppress per-domain lines, show summary only) |
+| | `-v` | Verbose output — `check`: one line per security check below *good* that costs points (informational rows such as the CORS default are left out); `fleet`: per-domain gate failures (a redirect alias lists only what its site does not); `correlate`/`report`: hash values in findings (report: since 0.8.0) |
+| | `-q` | Quiet output (suppress per-domain lines, show summary only). Works on `scan`, `fleet`, `correlate`; on `check` use `--brief` |
 | `--brief` | | Red-only output for gates/hooks: ≤ 10 lines per domain — missing/bad checks, HTTP errors, NOINDEX, scan errors; no good/warning lines. Implies `-q`. Works on `scan`, `check`, `fleet` |
 | `--lang <xx>` | | Send `Accept-Language: <xx>` on every fetch (incl. `--pages`). Default sends **no** `Accept-Language` at all (matches Googlebot) — a hardcoded `en-US` would audit a DE-default store's EN variant. The header actually sent is printed under `HTTP` |
-| `--fleet <path>` | | Read `domains` / `pages` from a `fleet.yaml` (default `./fleet.yaml` if present) — schema shared with looksy/texter/trusty: `domains: [...]`, `pages: [...]`, `locales: [...]`, `viewports: [...]`; peep uses only `domains` + `pages`. An explicit `.peeprc` domains list and an explicit `--pages` always win. When `pages` come from the file, a `Note: pages from <path> (N routes)` line on stderr says so; `scan` under an `--only` list that names neither `html` nor `seo` does not audit them |
-| `--cluster <name>` | | Cluster context for `check` command (`clean` or `adult`) |
+| `--fleet <path>` | | Read `domains` / `pages` from a `fleet.yaml` (default `./fleet.yaml` if present) — schema shared with looksy/texter/trusty: `domains: [...]`, `pages: [...]`, `locales: [...]`, `viewports: [...]`; peep uses only `domains` + `pages`. An explicit `.peeprc` domains list and an explicit `--pages` always win. When `pages` come from the file, a `Note: pages from <path> (N routes)` line on stderr says so; `scan` under an `--only` list that names neither `html` nor `seo` does not audit them. An explicit `--fleet` path that does not exist, cannot be read or names no domain is a usage error (exit 64) that names the file; the implicit `./fleet.yaml` stays optional and may hold only `pages`. Format: see "fleet.yaml" under Configuration |
+| `--cluster <name>` | | Cluster context for `check` / `fleet`: a name that starts with `clean` or `adult`, or a cluster the loaded `.peeprc` defines. Any other name is a usage error |
 | `--min-score <n>` | | Minimum security score for `check` command (default: 50). A value outside 0–100 is a usage error; the same holds for `--min-seo` |
-| `--require-security-txt` | | Fail `check` if `security.txt` is absent or its fetch failed |
+| `--require-security-txt` | | Fail `check` if `security.txt` is absent, its fetch failed, or it is not valid: no `Contact`, or an `Expires` that is missing, not a date, or in the past (since 0.8.0) |
 | `--require-email-auth` | | Fail `check` unless SPF is published with a `-all`/`~all` terminal and DMARC with `p=quarantine\|reject` — a transactional-mail domain without them is spoofable and lands in spam |
 | `--min-seo <n>` | | `check`/`fleet`. Fail if the SEO score of the root page or any `--pages` route is below `n` |
-| `--require-seo <checks>` | | `check`/`fleet`. Comma-separated SEO check names that must rate *good* on the root page and every `--pages` route, e.g. `"Open Graph,Canonical URL"`. A required `robots.txt`/`Sitemap` whose fetch failed also fails |
+| `--require-seo <checks>` | | `check`/`fleet`. Comma-separated SEO check names that must rate *good* on the root page and every `--pages` route, e.g. `"Open Graph,Canonical URL"`. A required `robots.txt`/`Sitemap` whose fetch failed also fails. A check rates below *good* on a wrong value too: a canonical on another host or path, an hreflang set with an invalid code, no `x-default`, no self-reference or a one-way link, a robots.txt that blocks all crawlers, a JSON-LD block that does not parse |
 | `--expect-hreflang <g>` | | `check`/`fleet`. Comma-separated `glob:none` pairs, e.g. `/blog/*:none` — routes matching the glob (trailing `*` = prefix match) are deliberately untranslated and exempt from the Hreflang check under `--require-seo` / `--min-seo` |
 | `--expect-noindex <g>` | | `check`/`fleet`. Comma-separated route globs (trailing `*` = prefix) that are noindex by design, e.g. `/404*` — a NOINDEX there is a note, not a failure; the site-wide switch stays `--expect noindex` |
-| `--expect <state>` | | `check` only. `--expect noindex` (aliases `--prelaunch`, `--allow-noindex`, `--stage pre-launch`) converts a noindex failure into a PASS annotated `noindex (declared pre-launch)` — for a site that's public for a payment-provider review but deliberately kept noindex until go-live. Must be passed explicitly per invocation, never a `.peeprc` default, so it can't mask a forgotten noindex after launch |
-| `--dns <server>` | | Pin DNS resolution to this server (e.g. `1.1.1.1`) instead of the OS resolver — see [DNS Resolution](#dns-resolution) |
+| `--expect <state>` | | `check`/`fleet`. Only `noindex` is accepted, any other state is a usage error. `--expect noindex` (aliases `--prelaunch`, `--allow-noindex`, `--stage pre-launch`) converts a noindex failure into a PASS annotated `noindex (declared pre-launch)` — for a site that's public for a payment-provider review but deliberately kept noindex until go-live. Must be passed explicitly per invocation, never a `.peeprc` default, so it can't mask a forgotten noindex after launch |
+| `--dns <server>` | | Pin DNS resolution to this server (e.g. `1.1.1.1`) instead of the OS resolver — see [DNS Resolution](#dns-resolution). The scan text echoes it as `Resolver: <server> (--dns)` |
 
 ## Scanners
 
@@ -178,18 +178,18 @@ Peep runs 11 scanners across three phases, plus two derived scores (`seo`, `secu
 
 | Scanner | What it checks |
 |---|---|
-| `dns` | A, AAAA, MX, TXT, NS, CNAME, CAA records; Google/Bing/Facebook verification tokens; parsed SPF (`include:`, `ip4:`/`ip6:`, terminal `all`) and `_dmarc` (policy, `rua`/`ruf` mailboxes) with a spoofability verdict (`+ SPF: -all …` / `- DMARC: none — spoofed mail is still delivered`); subdomains without their own `_dmarc` fall back to the organizational domain's record (`dmarcOrg`) |
+| `dns` | A, AAAA, MX, TXT, NS, CNAME, CAA records; Google/Bing/Facebook verification tokens; parsed SPF (`include:`, `ip4:`/`ip6:`, terminal `all`) and `_dmarc` (policy, `rua`/`ruf` mailboxes) with a spoofability verdict (`+ SPF: -all …` / `- DMARC: none — spoofed mail is still delivered`); subdomains without their own `_dmarc` fall back to the organizational domain's record (`dmarcOrg`); CAA is looked up the tree to the organisational domain (`dns.caaInheritedFrom` names the parent the records came from); a name that does not resolve at all is a scanner error (`scan:<domain>/dns`), not an empty record set |
 | `http` | Status, headers, timing, full redirect chain with each hop's status and HSTS (manual hop-by-hop, max 10), cookies, X-Robots-Tag |
 | `tls` | Certificate issuer, SAN list, protocol, cipher, expiry |
 | `whois` | Registrar, registrant org, creation/expiration dates (RDAP fallback for .dev, .app, etc.; an RDAP 429 is retried once after `Retry-After`, capped at 5 s). Each WHOIS field is read from its own line — an empty field stays empty |
-| `html` | Title, meta/OG tags, Twitter card tags (`twitter:card`, `twitter:image`, etc.), JSON-LD structured data (`@type`, `name`, `sameAs` for cross-site correlation), canonical URL, structure hashes, inline script/style hashes, comments, form/booking endpoints (Formspree, Calendly, Typeform, Tally, etc.); `metaRobots` for noindex detection |
+| `html` | Title, meta/OG tags, Twitter card tags (`twitter:card`, `twitter:image`, etc.), JSON-LD structured data (`@type`, `name`, `sameAs` for cross-site correlation), canonical URL, structure hashes, inline script/style hashes, comments, form/booking endpoints (Formspree, Calendly, Typeform, Tally, etc.); `metaRobots` (every robots / googlebot meta, joined) for noindex detection; `canonicalUrls` when a page has two different canonicals; `jsonLdErrors` when a JSON-LD block does not parse |
 | `analytics` | GA4, GTM, AdSense, Google Ads conversion, Umami (websiteId), Facebook Pixel, Clarity, Plausible, Cloudflare Analytics, Hotjar, Matomo, ExoClick, JuicyAds; TikTok / LinkedIn / Pinterest / Snap / X / Reddit pixels, Bing UET, Yandex Metrika; Segment, Mixpanel, Amplitude, PostHog, Sentry (org + DSN key), OneSignal; Stripe publishable key, PayPal client id, Shopify store, Klaviyo, Mailchimp account, Trustpilot; Intercom, Crisp, Tawk.to, HubSpot portal, Cookiebot, Disqus; Webflow site, Firebase project, Google API key, reCAPTCHA / hCaptcha / Turnstile site keys, Adobe Launch. 50+ DNS TXT verification tokens (Google, Facebook, Apple, Stripe, DocuSign, Atlassian, Notion, OpenAI, HubSpot, Zoho, Calendly, Shopify, …) land as `DNS:<vendor>`. With `--pages`, IDs found on subpages (checkout, contact, booking) are merged in — that's where Stripe keys and captcha site keys live |
 | `assets` | Favicon hash, CSS/JS file hashes (content-based by default; an entry hashed by URL — `--skip-content-hash`, or a file that could not be fetched — carries `hashOf: "url"`), font families/sources (including CSS `@font-face`), image count (`<img>` + inline `<svg>` + CSS `background-image`), OG/Twitter card images |
 | `robots` | `robots.txt` (blocked agents, `Disallow /`, disallow paths) + affiliate redirect path detection (`/go/`, `/out/`, `/aff/`, etc.); `ads.txt` pub-id parsing; `security.txt` (contacts, `Expires` with RFC 9116 <1y check, PGP signature); `humans.txt`; sitemap URLs |
 | `content` | Adult keyword scoring (configurable threshold), meta rating, RTA label, affiliate network detection (adult + clean), ad network detection |
-| `security` | Security headers score (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, COOP, COEP, CORP, security.txt, server version disclosure). Informational checks: CORS `Access-Control-Allow-Origin: *` wildcard, HTML comments OPSEC warning (framework markers such as React/Next `<!--$-->` hydration boundaries are ignored), CSP script allowlist cross-reference (scripts loaded from origins not in `script-src`). Also extracts form/booking providers declared in CSP (`calendly.com`, `formspree.io`, …) and violation-report collectors (CSP `report-uri`, `Report-To`, `Reporting-Endpoints` — e.g. `<account>.report-uri.com`, Sentry ingest) for fleet correlation |
+| `security` | Security headers score (HSTS, CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, COOP, COEP, CORP, security.txt (a warning when the file has no `Contact` or no valid, future `Expires`), server version disclosure). Informational checks: CORS `Access-Control-Allow-Origin: *` wildcard, HTML comments OPSEC warning (framework markers such as React/Next `<!--$-->` hydration boundaries are ignored), CSP script allowlist cross-reference (scripts loaded from origins not in `script-src`). Also extracts form/booking providers declared in CSP (`calendly.com`, `formspree.io`, …) and violation-report collectors (CSP `report-uri`, `Report-To`, `Reporting-Endpoints` — e.g. `<account>.report-uri.com`, Sentry ingest) for fleet correlation |
 | `tech` | Stack fingerprinting: frameworks (Next.js, Nuxt, Astro, Gatsby, Hugo, WordPress, etc.), CSS (Tailwind CSS via utility class analysis), CDNs (Cloudflare, Vercel, Netlify, AWS CloudFront), hosting (GitHub Pages, Cloudflare Pages — boosted by CNAME to `*.pages.dev`), servers (Nginx, Apache, Caddy), monitoring (NEL/Report-To network error logging) |
-| `seo` *(derived)* | SEO score over `html` + `robots`: title, meta description, canonical, Open Graph, Twitter card, language, viewport, JSON-LD, robots.txt, sitemap, hreflang, HTTPS. Addressable via `--only seo` (runs its source scanners); checks whose source scanner didn't actually produce a result — not selected under a partial `--only`, *or* selected but its fetch failed — are reported as *not evaluated* rather than failing, and the score itself is `null` ("not evaluated") rather than a fabricated 0 or 100 when nothing at all was evaluated. robots.txt and the sitemap are judged per file: only a 404/410 answer (or an HTML page served in place of the file) counts as missing; a fetch that fails (network error, timeout, 5xx, 403/429) leaves that check *not evaluated* |
+| `seo` *(derived)* | SEO score over `html` + `robots`: title, meta description, canonical, Open Graph, Twitter card, language, viewport, JSON-LD, robots.txt, sitemap, hreflang, HTTPS. The canonical is judged against the final URL of the page (another host is bad, another path a warning), an hreflang set is validated (codes, `x-default`, self-reference, one-way links under `--pages`), and a robots.txt that blocks all crawlers or Googlebot is bad unless the page is noindex. Addressable via `--only seo` (runs its source scanners); checks whose source scanner didn't actually produce a result — not selected under a partial `--only`, *or* selected but its fetch failed — are reported as *not evaluated* rather than failing, and the score itself is `null` ("not evaluated") rather than a fabricated 0 or 100 when nothing at all was evaluated. robots.txt and the sitemap are judged per file: only a 404/410 answer (or an HTML page served in place of the file) counts as missing; a fetch that fails (network error, timeout, 5xx, 403/429) leaves that check *not evaluated* |
 
 Use `--only` to run a subset: `peep scan example.com --only dns,tls,security`. Derived scores are selectable too — `peep scan example.com --only seo` runs `html` + `robots` and computes the score.
 
@@ -225,7 +225,7 @@ peep scan example.com                  # default: OS resolver wins, warns on dis
 peep scan example.com --dns 1.1.1.1    # bypass a stale OS negative-cache entry
 ```
 
-`--dns` also pins the `dns` scanner's own record queries to that server.
+`--dns` also pins the `dns` scanner's own record queries to that server. When every record query answers NXDOMAIN, the `dns` scanner reports `name does not resolve (NXDOMAIN)` as a scanner error instead of an empty record set; without `--dns` it first asks the OS resolver, so a name known only to the hosts file or mDNS keeps its (empty) DNS block.
 
 ## Noindex / Staging Detection
 
@@ -236,7 +236,7 @@ Peep detects sites that are not yet indexable and marks them as `NOINDEX`. A sit
 
 `NOINDEX` status is shown prominently in `scan`, `fleet`, and `report` output. The `check` command will fail if the site is still `NOINDEX`.
 
-On a noindex page — the root or a `--pages` route — four SEO checks are skipped, not scored: Meta Description, Canonical URL, Hreflang and Structured Data. `--min-seo` judges the remaining checks, and `--require-seo` cannot fail on a skipped one.
+On a noindex page — the root or a `--pages` route — four SEO checks are skipped, not scored: Meta Description, Canonical URL, Hreflang and Structured Data. `--min-seo` judges the remaining checks, and `--require-seo` cannot fail on a skipped one. A robots.txt that blocks crawlers is not held against a noindex page.
 
 ## Auth-Gated Targets
 
@@ -278,7 +278,7 @@ cluster at all — raise a `critical` cross-cluster finding and exit 2.
 > blocking adult content, a parental-control product, or a news article can
 > trip `critical` keywords and classify as ADULT. Since `check` gates deploys on
 > this, tune `thresholds.adultScore` for your fleet and treat a surprising
-> ADULT verdict as "inspect the signals" (`peep classify -v`) rather than
+> ADULT verdict as "inspect the signals" (`peep classify -j`) rather than
 > ground truth.
 
 ## Correlation
@@ -288,8 +288,8 @@ The `correlate` and `report` commands compute a pairwise similarity matrix acros
 | Severity | Examples |
 |---|---|
 | **critical** | Shared GA4/AdSense/GTM/Umami ID, shared Facebook pixel, shared Plausible `data-domain`, shared account-level vendor key (Stripe, PayPal, Google Ads, Mailchimp, Shopify store, Sentry DSN, TikTok/LinkedIn/Pinterest/Snap/X/Reddit pixel, Bing UET, Yandex, Hotjar, Segment, Mixpanel, Amplitude, PostHog, Klaviyo), TLS SAN covering both domains, adult content on clean site, shared Google/Bing/Facebook DNS verification tokens, SPF `include:`/`redirect=` naming another fleet domain, DMARC/CAA reports sent to a mailbox on another fleet domain, shared CAA `accounturi=` |
-| **high** | Shared favicon hash, same IP (cross-cluster), shared registrant org, identical ads.txt, shared ads.txt pub-ids across clusters, shared JSON-LD `sameAs` URLs, shared JS content hashes (cross-cluster), shared form/booking endpoints (Formspree, Calendly, etc.), shared Clarity project, shared self-hosted Plausible/Umami instance, shared workspace-level vendor key (Intercom, Crisp, Tawk, HubSpot, reCAPTCHA/hCaptcha/Turnstile site key, Google API key, Firebase, Webflow, Cookiebot, OneSignal, …), same DMARC `rua`/`ruf` or CAA `iodef` mailbox on 2+ sites, shared SPF sender IP (cross-cluster), shared CSP/NEL report collector (`<account>.report-uri.com`, Sentry ingest, identical endpoint) |
-| **medium** | Shared MX records (cross-cluster), registration dates within 7 days, shared meta generator (cross-cluster), shared affiliate redirect paths across clusters, shared CSS content hashes (cross-cluster), shared `twitter:site` handle, shared form/booking provider declared in CSP (Calendly/Formspree, fleet-wide or pairwise), shared non-commodity SPF `include:` (cross-cluster), the site's own CSS/JS at the same path with different or unhashed content (`shared-css-path` / `shared-js-path`, cross-cluster), same security-header policy (`shared-header-policy`, cross-cluster) |
+| **high** | Shared favicon hash, same IP (cross-cluster), shared registrant org, identical ads.txt, shared ads.txt pub-ids across clusters, shared JSON-LD `sameAs` URLs, shared JS content hashes (cross-cluster), shared form/booking endpoints (Formspree, Calendly, etc.), shared Clarity project, shared self-hosted Plausible/Umami instance, shared workspace-level vendor key (Intercom, Crisp, Tawk, HubSpot, reCAPTCHA/hCaptcha/Turnstile site key, Google API key, Firebase, Webflow, Cookiebot, OneSignal, …), same DMARC `rua`/`ruf` or CAA `iodef` mailbox on 2+ sites, shared SPF sender IP (cross-cluster), shared CSP/NEL report collector (`<account>.report-uri.com`, Sentry ingest, identical endpoint), a profile URL or social handle exposed by two or more sites — `security.txt` `Contact:` URL, JSON-LD `sameAs`, `twitter:site` / `twitter:creator` (`shared-profile`; not restated when `sameAs` or `twitter:site` already matches on every one of them) |
+| **medium** | Shared MX records (cross-cluster), registration dates within 7 days, shared meta generator (cross-cluster), shared affiliate redirect paths across clusters, shared CSS content hashes (cross-cluster), shared `twitter:site` handle, shared form/booking provider declared in CSP (Calendly/Formspree; pairwise, plus a fleet-wide rollup from three sites), shared non-commodity SPF `include:` (cross-cluster), the site's own CSS/JS at the same path with different or unhashed content (`shared-css-path` / `shared-js-path`, cross-cluster), same security-header policy (`shared-header-policy`, cross-cluster) |
 | **low** | Shared nameservers, shared robots.txt hash, shared font sources, shared sitemap URL patterns, shared IP (same cluster), shared MX/head structure/generator/CSS/JS/SPF (same cluster — downgraded), same own CSS/JS path or security-header policy (same cluster) |
 
 **Same-cluster scoring**: Infrastructure findings (MX, head/body structure, generator, inline scripts, CSS, favicon) between domains in the same cluster are automatically downgraded in severity, since sharing is expected within a cluster. Cross-cluster sharing of the same signals remains at full severity.
@@ -298,9 +298,11 @@ The `correlate` and `report` commands compute a pairwise similarity matrix acros
 
 **Coverage caveat**: sites whose fetch failed or that returned an error status contribute only DNS/TLS/WHOIS signals — none of their HTML, analytics or asset fingerprints were observed. The report lists them under `Coverage: n/N sites reachable` (JSON: `unreachable[]`) and the "looks good" verdict is annotated, so 7 dead sites out of 10 can't masquerade as a well-isolated fleet.
 
-**Redirect aliases**: a scanned host whose final URL lands on another scanned host (`www.example.com` → `example.com`) is the same site, not a second one. `correlate` and `report` leave it out of the pairwise matrix. `fleet` counts it once in its rollups: the spoofable, NOINDEX and error-status lists, `same check fails on N/M domains` (M counts sites), and `check.rollup[]` / `findings[]` of `fleet -j`. `classify` and the Per-Site Summary of `report` print one `→ <target> (same site)` line for it. Nothing is hidden: a failure or finding that only the alias has stays listed under the alias's own name, a clean-cluster violation on an alias is always printed, and the per-host data (`results[]`, `check.results[]`, every `classify -j` row) stays complete. When folding leaves fewer than two sites, correlation is skipped: the report says `Not evaluated — correlation skipped.` and prints no verdict and no matrix.
+**Fleet-wide rollups**: a `sameAs` URL, form endpoint, CSP form provider or `twitter:site` handle shared by three or more sites adds one `fleet-wide-*` finding per value beside the pairwise findings. On two sites only the pairwise finding is reported — one shared fact, one penalty.
 
-**Security-header policy**: `shared-header-policy` fires when at least two of three hand-set parts are identical on both sites — the `Permissions-Policy` value (5+ directives; case, spacing and order ignored), the CSP directive skeleton (4+ directives; nonces, hashes, the site's own host and report collectors ignored) and the complete COOP/COEP/CORP trio. One matching part, or a short common preset, is not reported.
+**Redirect aliases**: a scanned host whose final URL lands on another scanned host (`www.example.com` → `example.com`) is the same site, not a second one. `correlate` and `report` leave it out of the pairwise matrix. `fleet` counts it once in its rollups: the spoofable, NOINDEX and error-status lists, `same check fails on N/M domains` (M counts sites), and `check.rollup[]` / `findings[]` of `fleet -j`. The `fleet -v` detail folds the same way (since 0.8.0): an alias lists only the failures its site does not list. `classify` and the Per-Site Summary of `report` print one `→ <target> (same site)` line for it. Nothing is hidden: a failure or finding that only the alias has stays listed under the alias's own name, a clean-cluster violation on an alias is always printed, and the per-host data (`results[]`, `check.results[]`, every `classify -j` row) stays complete. When folding leaves fewer than two sites, correlation is skipped: the report says `Not evaluated — correlation skipped.` and prints no verdict and no matrix. In JSON the skipped report carries `"score": null` and `"matrix": {}` (since 0.8.0; 0.7.0 wrote `100` and a 1×1 matrix). A run with no gate failure ends with `deploy gates: N site(s), all pass`; under `--only` the line reads `no failure — only <list> scanned, other gates not evaluated`.
+
+**Security-header policy**: `shared-header-policy` fires when at least two of three hand-set parts are identical on both sites — the `Permissions-Policy` value (5+ directives; case, spacing and order ignored), the CSP policy (4+ directives; nonces, hashes, the site's own host and report collectors ignored) — or, when the policies differ, the CSP directive set (8+ directives: the same directive names and the same directives closed with `'none'`, whatever hosts each site allows) and the complete COOP/COEP/CORP trio. One matching part, or a short common preset, is not reported. The part labels in the finding are `CSP policy (N directives)` and `CSP directive set (N directives)`; one CSP never counts as two parts.
 
 **Asset paths**: a CSS/JS file the site serves itself is compared by content hash. When the content differs or was not hashed (`--skip-content-hash`, a failed fetch), the same path on both sites is `shared-css-path` / `shared-js-path` — a discounted commodity signal, never a shared hash. The same off-site URL on both sites still counts as the same file.
 
@@ -314,7 +316,7 @@ A 9-domain single-cluster fleet sharing only commodity infrastructure (MX + temp
 
 ## `peep diff` — Snapshot Comparison
 
-Compare two JSON outputs from any `peep` command to track changes over time:
+Compare two JSON outputs of `peep` (`scan`, `fleet`, `check`, `correlate` with `-j`, or a `report --out <file>.json` file) to track changes over time. A JSON file that is none of these is refused with exit 64:
 
 ```bash
 peep diff audit-2026-01.json audit-2026-02.json
@@ -325,11 +327,13 @@ Shows: new/resolved correlation findings, new/removed domains, analytics and thi
 
 It also compares the identity and linkage surface: JSON-LD types and `sameAs` profile URLs, e-mail addresses and form endpoints found on the page, `exposedIdentifiers` (by kind and value), the root canonical URL, the favicon hash, CAA records, the DNSSEC state, the WHOIS registrant organization, and the TLS issuer and SAN list. A field is compared only when both files carry it, so a baseline written before a field existed never reads as a removal. In `-j` output these entries have `type: "opsec_change"`; the canonical URL is a `page_change`.
 
-A field that is present but not shaped the way peep writes it (a hand-edited file, a much older peep) is skipped, never fatal: the text report prints `skipped: <domain>: <field> (unexpected shape)`, `-j` lists it in `compared.skipped`, and a diff with a skipped field says `No differences in the compared fields — N field(s) skipped.` instead of `No differences found.`
+Since 0.8.0 it also compares the deploy surface and the rest of what correlation reads: DNS verification tokens (`new verification token: <service>: <token>`), the HTTP status, the final URL, the redirect chain with each hop's status and HSTS, `X-Robots-Tag` and the robots meta, the policy headers (CSP and Permissions-Policy directive by directive; a nonce is not drift), security checks that started or stopped failing, NS / MX / A / TXT records, the WHOIS registrar, the robots.txt hash and whether it blocks every crawler, security.txt and its contacts, third-party script origins, the twitter handles, HTML comments, every analytics vendor, and per-page form endpoints.
 
-The summary line counts a `--pages` route that appeared or disappeared as added / removed, not as changed.
+A field that is present but not shaped the way peep writes it (a hand-edited file, a much older peep) is skipped, never fatal: the text report prints `skipped: <domain>: <field> (unexpected shape)`, `-j` lists it in `compared.skipped`, and a diff with a skipped field says `No differences in the compared fields — N field(s) skipped.` instead of `No differences found.` A section that only one file scanned (a full scan against `--only dns`, a scan with `--pages` against one without, a report against a scan file) is never read as a removal: the text report prints `not compared: <domain>: <sections> (absent in the first|second file)`, `-j` lists it in `compared.notCompared`, and the result line says `… M not compared.`
 
-`diff` compares only these semantic fields. Volatile data — timestamps, timings, TLS expiry countdowns, per-build asset hashes — is never compared, so a Next.js redeploy with no real change diffs clean.
+The summary line counts a `--pages` route, an id, a token or a list entry that appeared or disappeared as added / removed, not as changed.
+
+`diff` compares only these semantic fields. Volatile data — timestamps, timings, TLS expiry countdowns, per-build asset hashes, page-structure hashes, the sitemap hash — is never compared, so a Next.js redeploy with no real change diffs clean. The footer names what was compared: `compared: index state, analytics ids, … — ignored 11 volatile (…)`.
 
 ## `peep check` — Deploy Gate
 
@@ -341,7 +345,7 @@ peep check mysite.com --min-score 70
 peep check mysite.com --require-security-txt
 peep check mysite.com --require-email-auth              # SPF -all/~all + DMARC quarantine/reject
 peep check mysite.com --cluster clean --allow-noindex   # pre-launch: noindex is intentional
-peep check mysite.com --only tls,robots                  # gates whose scanner didn't run are noted (naming the gate), not failed
+peep check mysite.com --only tls,robots                  # gates whose scanner didn't run are noted (naming the gate), not failed; the root's status and noindex are always judged
 peep check mysite.com --pages /de,/en --require-seo "Open Graph,Canonical URL" --min-seo 80
 ```
 
@@ -350,15 +354,16 @@ Exit 0 only if **all** of:
 - No adult signals detected (if `--cluster clean`)
 - Site is **not** NOINDEX (indexable by search engines) — unless declared
   pre-launch, see below
+- robots.txt does not close the site (`Disallow: /` for every crawler or for Googlebot) — unless declared pre-launch (since 0.8.0; judged when the robots scanner ran)
 - Security header score >= `--min-score` (default: 50)
-- `security.txt` present (if `--require-security-txt`)
+- `security.txt` present and valid — a `Contact`, and an `Expires` that parses and is not in the past (if `--require-security-txt`)
 - SPF published with `-all`/`~all` and DMARC with `p=quarantine|reject` (if `--require-email-auth`) — a storefront that sends order mail from a domain with no DMARC is both spoofable and headed for spam
 - SEO score of the root page and every `--pages` route >= `--min-seo` (if given); the failure names the checks that dragged it down
 - Every check named in `--require-seo` (e.g. `"Open Graph"`) rates *good* on the root page and every `--pages` route — the "a page lost its `og:image` in this deploy" gate
-- Every `--pages` route answers 2xx and is not noindex (unless declared pre-launch) (`--pages all` gates every sitemap page)
+- Every `--pages` route answers 2xx and is not noindex (unless declared pre-launch) (`--pages all` gates every sitemap page) A `/` in `--pages` is the root and is judged once.
 - No scanner failed outright (any scanner, not only DNS/HTTP/TLS; deliberate skips such as an explicit `http://` target's TLS/WHOIS are not failures)
 
-Exit 1 with a clear explanation of what failed. A mistake in the command itself — an unknown `--require-seo` name, a malformed flag value, a missing `--config` file — exits 64 instead, so CI can tell a typo from a failing site.
+Exit 1 with a clear explanation of what failed. A mistake in the command itself — an unknown flag or command, a flag the command does not read, an unknown `--require-seo` or `--only` name, a malformed flag value, a missing or unusable `--config` or `--fleet` file — exits 64 instead, so CI can tell a typo from a failing site.
 
 ### Pre-launch noindex
 
@@ -390,6 +395,8 @@ CAA records and prints a verdict per record:
     ~ DMARC: p=none rua=dmarc@example.com — p=none — monitoring only, spoofed mail is still delivered
 ```
 
+A host with no CAA of its own inherits the records of the closest parent that has some (RFC 8659), up to the organisational domain; the line then reads `CAA: inherited from example.com — issue letsencrypt.org`. `CAA: none — any CA may issue certificates for this domain` is printed only when no name on that path publishes CAA.
+
 - **SPF** — `-all` / `~all` is good; `?all`, no terminal, or `+all` is weak/bad;
   more than 10 `include:`/`redirect=` terms exceeds the DNS-lookup limit
   (permerror). A domain that never sends mail should still publish
@@ -420,7 +427,7 @@ CAA records and prints a verdict per record:
   no MX and no SPF sender, `check --require-email-auth` suggests the
   null-sender set instead of a mailbox: `_dmarc TXT "v=DMARC1; p=reject;"`,
   `TXT "v=spf1 -all"`, `MX "0 ."`. A `rua=mailto:postmaster@<domain>` is only
-  suggested when the domain has an MX to receive it.
+  suggested when the domain has an MX to receive it. Only the records the host does not publish yet are listed: a host that already has a null MX gets `no mail exchange and no SPF sender — publish the rest of the null-sender set: …`.
 
 Beyond posture, these records are **ownership signals** the correlation stage
 uses: the same `rua=` mailbox on two domains is the same mail administrator; an
@@ -472,9 +479,13 @@ Since 0.6.0: `check:<domain>/<rule>` (deploy-gate failures, crit; on
 `seo:<domain>/<check>@<route>` (one per `--pages` route issue), and
 warning-rated `sec:` rows are now `warn`.
 
+Since 0.8.0: ids are unique within one result's `findings[]`; a `/` in `--pages` adds no `…@/` twin of the root's SEO findings; the `hint` of a `check:` finding is the `peep check` command with the gate flags of the run (`peep check example.com --min-seo 99 --pages /,/404`); new ids `check:<domain>/robots-txt-blocks-crawlers` and `check:<domain>/security-txt-invalid`.
+
 Since 0.6.1: the `robots` block gains `sitemapState` (`present` / `absent` /
 `unknown` / `unverified`); `robots.fetchFailed` lists probes that got no
 definitive answer. Neither is a finding — read them from the report itself.
+
+Since 0.8.0, all optional: `html.canonicalUrls` (set when a page has two or more different canonicals), `html.jsonLdErrors` (JSON-LD blocks that do not parse), `pageAudits[].notAudited` (the media type of a route that is not an HTML page — `seoScore` is `null`), `robots.sitemapReadUrl` (the sitemap `--pages all` read). `html.metaRobots` joins every robots / googlebot meta with `, `.
 
 Since 0.7.0: `fleet -j` gains an optional top-level
 `aliases: [{ from, to }]`, present only when a scanned host redirects to
@@ -515,11 +526,11 @@ One real record (`peep scan example.com --json | jq '.findings[] | select(.id | 
 - `exposedIdentifiers[]` — `{ kind, value, source }`. `email`: DMARC `rua`/`ruf`,
   CAA `iodef`, `security.txt` and the page itself. Since 0.7.0 also `profile`
   (JSON-LD `sameAs` URLs, a `security.txt` `Contact:` URL) and `handle`
-  (`twitter:site`, `twitter:creator`).
+  (`twitter:site`, `twitter:creator`). Since 0.8.0 an address found on the page carries `source: "HTML page"` (was `"HTML mailto"`). Since 0.8.0 a `profile` or `handle` exposed by two or more sites is the correlation finding `shared-profile`.
 - `assets.cssHashes[]` / `assets.jsHashes[]` — since 0.7.0 an entry whose `hash`
   is a hash of the URL, not of the content, carries `hashOf: "url"` (absent =
   content hash). The `correlate` / `report` JSON carries `assetsSkipped: true`
-  when the run used `--skip-assets`.
+  when the run used `--skip-assets`. Since 0.8.0 it carries `contentHashSkipped: true` when CSS/JS content was not hashed, and `score` is `null` (with `matrix: {}`) when correlation was skipped.
 
 Since 0.7.0: `http.hops` lists every followed redirect as
 `{ url, status, hsts }` — the request that answered, its 3xx status, and
@@ -534,12 +545,9 @@ A `--pages` route that
 redirected carries `pageAudits[].redirectStatus` (first hop) and
 `pageAudits[].redirectedTo` (final URL).
 
-Volatile fields (`timestamp`, `duration`, `http.timing`, TLS expiry, per-build
-asset hashes) are never compared by `peep diff`; its footer says how many
-fields were compared and which were ignored, and `compared.skipped` lists any
-field it could not read (`<domain>: <field>`). `peep diff` reads all three
-envelope shapes above, plus a bare `ScanResult[]` array and a correlation
-report.
+Since 0.8.0, additive: `dns.caaInheritedFrom` (the parent name a subdomain's CAA records were found at; absent when the host has its own CAA or none was found) and `assets.inlineSvgCount` (how many of `assets.imageCount` are inline `<svg>` elements). A name that does not resolve has `dns: null` and an `errors[]` entry for the `dns` scanner.
+
+Volatile fields (`timestamp`, `duration`, `http.timing`, TLS expiry, per-build asset hashes, page-structure hashes, the sitemap hash) are never compared by `peep diff`; its footer names the groups it compared and the fields it ignored (`compared.groups`, `compared.ignored`), `compared.skipped` lists any field it could not read (`<domain>: <field>`), and `compared.notCompared` lists what only one file carried. `peep diff` reads all three envelope shapes above, `check -j`, a bare `ScanResult[]` array and a correlation report; any other JSON is a usage error (exit 64).
 
 ## Not in scope: is this repo safe to push?
 
@@ -552,10 +560,12 @@ plus the identifier rules in `.gitleaks.toml`, run by `snuff`.
 
 Create a `.peeprc` file (JSON). Searched in order:
 
-1. Path given via `--config` (must exist and parse — otherwise exit 64)
+1. Path given via `--config` (must exist, hold a JSON object, and carry only known keys with usable values — otherwise exit 64)
 2. `./.peeprc`
 3. `./.peeprc.json`
 4. `~/.peeprc`
+
+When the run adopts one of the three implicit files it says so on stderr (`Note: config from ./.peeprc`). In an implicit file an unknown key is a warning (`Warning: unknown key(s) in config ./.peeprc: tresholds — ignored`); a value that cannot work is a usage error in every file (`config ./.peeprc: scanning.concurrency must be an integer of 1 or more (found 0)`, exit 64). The known keys are the ones in the example below plus `scanning.only`, `scanning.scheme`, `scanning.dnsServer`, `scanning.acceptLanguage` and `scanning.hostOverride`.
 
 ```json
 {
@@ -584,11 +594,11 @@ Create a `.peeprc` file (JSON). Searched in order:
 
 - **`fleet.domains`** — list of domains to scan. Domain names are normalized (protocol + trailing slash stripped). If empty but `fleet.clusters` has entries, domains are auto-populated from all cluster values.
 - **`fleet.clusters`** — named groups; cluster names starting with `"adult"` are treated as adult clusters
-- **`thresholds.adultScore`** — content score >= this classifies a site as ADULT (default: 30)
+- **`thresholds.adultScore`** — content score >= this classifies a site as ADULT (default: 30) — used by `scan`, `check`, `fleet`, `report` and, since 0.8.0, `classify`
 - **`thresholds.correlationWarning`** — isolation score < this triggers exit code 1 (default: 40)
 - **`thresholds.correlationCritical`** — used in critical finding logic (default: 70)
-- **`scanning.concurrency`** — max parallel domain scans (default: 5)
-- **`scanning.timeout`** — HTTP/TLS/asset fetch timeout in ms (default: 25000 — above a CDN edge's own connect timeout to the origin, so a dead origin shows as the edge's 522 rather than a bare timeout). A timeout error names the duration (`request timed out after 25s`); after an https timeout the `http://` fallback waits at most 10 s
+- **`scanning.concurrency`** — max parallel domain scans (default: 5; an integer of 1 or more)
+- **`scanning.timeout`** — HTTP/TLS/asset fetch timeout in ms (default: 25000 — above a CDN edge's own connect timeout to the origin, so a dead origin shows as the edge's 522 rather than a bare timeout). Must be above 0. A timeout error names the duration (`request timed out after 25s`); after an https timeout the `http://` fallback waits at most 10 s
 - **`scanning.whoisEnabled`** — set `false` to disable WHOIS globally (default: true)
 - **`scanning.hashContent`** — fetch and hash CSS/JS content instead of just URLs (default: true; toggle per-run with `--hash-content` / `--skip-content-hash`)
 
@@ -598,6 +608,17 @@ Create a `.peeprc` file (JSON). Searched in order:
 { "fleet": { "domains": ["http://127.0.0.1:4321", "http://127.0.0.1:4322"] } }
 ```
 
+### fleet.yaml
+
+A `fleet.yaml` (shared with looksy) holds up to four top-level keys — `domains`, `pages`, `locales`, `viewports`; peep reads `domains` and `pages`. Each key takes a block list, an inline list or a single value; quotes and `#` comments are stripped:
+
+    domains:
+      - "site-a.example"   # apex
+      - www.site-a.example
+    pages: [/, /about]
+
+A key outside the four is a warning. `test/fixtures/fleet-yaml-cases.json` holds the cases peep and looksy both parse the same way.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -605,18 +626,20 @@ Create a `.peeprc` file (JSON). Searched in order:
 | 0 | All clear |
 | 1 | Warnings — isolation score below `correlationWarning` threshold, or `check` failed |
 | 2 | Critical — shared tracking IDs, cross-cluster violations, adult content on clean sites |
-| 64 | Usage error — invalid flag value, unknown check name, missing argument, `--config` file missing or unparsable. The command did not run |
+| 64 | Usage error — unknown command, unknown flag, a flag the command does not read, a flag with no value or an invalid one, unknown check or scanner name, missing argument, `--config` file missing, unparsable or holding an unknown key or an unusable value, an explicit `--fleet` file missing or without domains. The command did not run |
 
 Per command — only `check` is a deploy gate:
 
 | Command | Exit code |
 |---|---|
-| `check` | 0 = every gate passed, 1 = a gate failed (a scanner that failed outright is a failure), 64 = usage error (no domain, unknown `--require-seo` name, malformed `--expect-hreflang`, `--min-score` / `--min-seo` outside 0–100) |
-| `scan`, `scan -j` | 0 even when a scanner failed outright or findings exist; 2 only for adult content on a clean cluster; 64 with no domain |
-| `fleet`, `fleet -j` | 0 even when deploy gates fail or scanners fail (the failures are in the output and in `check`/`findings`); 64 when no domains are given or a gate flag is invalid |
-| `correlate`, `report` | 1 / 2 by isolation score and critical findings, as above; 64 with no domains, and for `report -j` (no JSON on stdout — use `report --out <file>.json`, `correlate -j` or `fleet -j`) |
-| `classify` | 2 for adult content on a clean cluster (text and `-j`); 64 with no domains; else 0 |
-| `diff` | 0; 1 on unreadable input; 64 when a file argument is missing |
+| `check` | 0 = every gate passed, 1 = a gate failed (a scanner that failed outright is a failure), 64 = usage error (no domain, a flag `check` does not read, unknown `--require-seo` or `--only` name, malformed `--expect-hreflang`, `--min-score` / `--min-seo` outside 0–100, unknown `--cluster` or `--expect` value) |
+| `scan`, `scan -j` | 0 even when a scanner failed outright or findings exist; 2 only for adult content on a clean cluster; 64 with no domain, an unknown `--only` name, a `--format` other than `text` / `json`, or a flag `scan` does not read (`--cluster`, `--min-score`, `-v`) |
+| `fleet`, `fleet -j` | 0 even when deploy gates fail or scanners fail (the failures are in the output and in `check`/`findings`); 64 when no domains are given, a gate flag is invalid, or a flag `fleet` does not read is passed (`--out`) |
+| `correlate`, `report` | 1 / 2 by isolation score and critical findings, as above, each with a closing `Exit code N: …` line that says why; a skipped correlation (fewer than two sites) has no score and exits 0 unless a critical finding exists; 64 with no domains, and for `report -j` (no JSON on stdout — use `report --out <file>.json`, `correlate -j` or `fleet -j`); 64 for `--out` into a missing directory |
+| `classify` | 2 for adult content on a clean cluster, or on a site in no cluster once clusters are configured (text and `-j`); 64 with no domains or a flag it does not read (`--skip-whois`, `--cluster`, `-v`); else 0 |
+| `diff` | 0; 1 on unreadable input; 64 when a file argument is missing, a third file is given, or a flag other than `--format` / `-j` is passed |
+
+An unknown command (`peep scna example.com`) exits 64 with one line; it used to print the help and exit 0.
 
 Gate each domain with `peep check`; read `fleet`'s `check` block and `findings[]` for the rollup.
 

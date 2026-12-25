@@ -4,7 +4,7 @@ import {
   expandScanners,
   SELECTABLE_SCANNERS,
 } from '../scanners/index.js';
-import type { PeepConfig, CheckResult, ScanResult } from '../types.js';
+import type { PeepConfig, CheckResult, ScanResult, PageAudit, SecurityTxtSummary } from '../types.js';
 import { checkFindings } from '../findings.js';
 import {
   c,
@@ -26,6 +26,11 @@ import { UsageError } from '../cli.js';
 import { SCORED_SECURITY_ROWS } from '../scanners/security.js';
 
 const DEFAULT_SECURITY_THRESHOLD = 50;
+
+/** SEO checks scanSeo does not evaluate on a noindex page (src/scanners/seo.ts,
+ *  the `noindex && htmlScanned` branch) — a `--require-seo` for one of them is
+ *  not judged there, and the gate says so. */
+const NOINDEX_SKIPPED_SEO_CHECKS = ['Meta Description', 'Canonical URL', 'Hreflang', 'Structured Data'];
 
 export interface CheckGateOptions {
   clusterOverride: string | null;
@@ -61,6 +66,42 @@ export interface CheckGateResult {
   clusterName: string | null;
   failures: string[];
   notes: string[];
+}
+
+/** Who a robots.txt closes the whole site to: `all crawlers` (`Disallow: /` under
+ *  `User-agent: *`), `Googlebot`, or null. Null too when the robots scanner did not
+ *  run or its result carries no summary (JSON older than 0.2). */
+export function robotsBlockedAgent(r: Pick<ScanResult, 'robots'>): string | null {
+  const sum = r.robots?.robotsSummary;
+  if (!sum) return null;
+  if (sum.blocksAll) return 'all crawlers';
+  return sum.blockedAgents.some((a) => a.toLowerCase() === 'googlebot') ? 'Googlebot' : null;
+}
+
+/** Why a published security.txt does not satisfy RFC 9116 (`Contact` and `Expires`
+ *  are both required), or null when it does. Null too without a summary (JSON
+ *  older than 0.2): presence is then all that can be judged. */
+export function securityTxtInvalidReason(sum: SecurityTxtSummary | undefined): string | null {
+  if (!sum) return null;
+  const why: string[] = [];
+  if (sum.contacts.length === 0) why.push('no Contact field');
+  if (sum.expires === null) why.push('no Expires field');
+  else if (sum.expiresInDays === null) why.push(`Expires "${sum.expires}" is not a date`);
+  else if (sum.expiresInDays < 0) why.push(`expired ${-sum.expiresInDays} day${sum.expiresInDays === -1 ? '' : 's'} ago`);
+  return why.length > 0 ? why.join(', ') : null;
+}
+
+/** ` (redirects to /404, 308)` for a route that redirected, '' otherwise. Same-origin
+ *  targets print as a path. A suffix, so `classifyCheckFailure` (src/utils.ts) still
+ *  reads the route and the rule from the head of the line. */
+export function routeHop(p: Pick<PageAudit, 'url' | 'redirectStatus' | 'redirectedTo'>): string {
+  if (!p.redirectedTo) return '';
+  let to = p.redirectedTo;
+  try {
+    const u = new URL(p.redirectedTo);
+    if (u.origin === new URL(p.url).origin) to = `${u.pathname}${u.search}`;
+  } catch { /* keep the raw value */ }
+  return ` (redirects to ${to}${p.redirectStatus ? `, ${p.redirectStatus}` : ''})`;
 }
 
 /**
@@ -121,6 +162,15 @@ export function evaluateCheck(
     }
   }
 
+  // Check 2b: robots.txt must not close the site. `Disallow: /` for every crawler
+  // or for Googlebot de-indexes the site as surely as a noindex, and the same
+  // pre-launch declaration turns it into a note. Judged when the robots scanner ran.
+  const robotsBlock = authGate ? null : robotsBlockedAgent(scanResult);
+  if (robotsBlock) {
+    if (opts.expectNoindex) notes.push(`robots.txt blocks ${robotsBlock} (declared pre-launch)`);
+    else failures.push(`robots.txt blocks ${robotsBlock} (Disallow: /) — remove the rule before deploying`);
+  }
+
   const selected = opts.only ? new Set(expandScanners(opts.only)) : null;
   const ran = (name: string) => !selected || selected.has(name);
 
@@ -150,10 +200,16 @@ export function evaluateCheck(
           ? `security.txt not found — its fetch failed, so it is not confirmed absent; required by --require-security-txt`
           : `security.txt not found — required by --require-security-txt`,
       );
+    } else {
+      const why = securityTxtInvalidReason(scanResult.robots.securityTxtSummary);
+      if (why) failures.push(`security.txt invalid — ${why}; required by --require-security-txt (RFC 9116)`);
     }
   }
 
   // Check 5: SEO gates — root page and each --pages route.
+  const expectHreflang = opts.expectHreflang ?? [];
+  const hreflangExpectedNone = (route: string) =>
+    expectHreflang.some((e) => e.value === 'none' && routeMatchesGlob(route, e.glob));
   const minSeo = opts.minSeoScore ?? null;
   const required = (opts.requiredSeoChecks ?? [])
     .map((n) => n.trim().toLowerCase())
@@ -179,21 +235,23 @@ export function evaluateCheck(
         label: string;
         score: number | null;
         failing: Array<{ name: string; detail: string }>;
+        noindex: boolean;
       }> = [];
       if (scanResult.seo) {
         targets.push({
           label: '/',
           score: scanResult.seo.score,
           failing: scanResult.seo.checks.filter((ch) => ch.rating !== 'good'),
+          noindex: scanResult.isNoindex,
         });
       }
       for (const p of scanResult.pageAudits ?? []) {
-        if (p.ok) targets.push({ label: p.route, score: p.seoScore, failing: p.seoIssues ?? [] });
+        // The root page is the first target already: a "/" in --pages is not a second one.
+        if (p.ok && !(p.route === '/' && scanResult.seo)) targets.push({ label: p.route, score: p.seoScore, failing: p.seoIssues ?? [], noindex: p.isNoindex });
       }
-      const expectHreflang = opts.expectHreflang ?? [];
-      const hreflangExpectedNone = (route: string) =>
-        expectHreflang.some((e) => e.value === 'none' && routeMatchesGlob(route, e.glob));
       for (const t of targets) {
+        const unjudged = t.noindex ? NOINDEX_SKIPPED_SEO_CHECKS.filter((n) => required.includes(n.toLowerCase())) : [];
+        if (unjudged.length > 0) notes.push(`${t.label}: ${unjudged.join(', ')} not evaluated (noindex)`);
         const failing = hreflangExpectedNone(t.label)
           ? t.failing.filter((f) => f.name !== 'Hreflang')
           : t.failing;
@@ -224,8 +282,11 @@ export function evaluateCheck(
           if (required.includes(name.toLowerCase())) notes.push(`SEO check "${name}" not evaluated (robots excluded by --only)`);
         }
       }
-      for (const p of scanResult.pageAudits ?? []) if (p.ok && p.hreflang.length === 0 && hreflangExpectedNone(p.route)) notes.push(`${p.route}: Hreflang exempt (--expect-hreflang)`);
     }
+  }
+  // Named with or without an SEO gate: the exemption also changes the route's score.
+  if (!authGate) {
+    for (const p of scanResult.pageAudits ?? []) if (p.ok && p.hreflang.length === 0 && hreflangExpectedNone(p.route)) notes.push(`${p.route}: Hreflang exempt (--expect-hreflang)`);
   }
 
   // Check 6: every --pages route must answer (2xx) and, unless declared
@@ -233,6 +294,8 @@ export function evaluateCheck(
   // broken deploy even when the homepage is fine. Skipped when auth-gated —
   // every route was redirected to the same login page.
   for (const p of authGate ? [] : (scanResult.pageAudits ?? [])) {
+    // The root's status and noindex are checks 0 and 2 whenever the root was fetched.
+    if (p.route === '/' && scanResult.http) continue;
     if (!p.ok) {
       failures.push(
         `Route ${p.route} ${p.statusCode ? `returned HTTP ${p.statusCode}` : 'unreachable'}`,
@@ -240,7 +303,7 @@ export function evaluateCheck(
     } else if (p.isNoindex && (opts.expectNoindexRoutes ?? []).some((g) => routeMatchesGlob(p.route, g))) {
       notes.push(`${p.route}: noindex (expected by --expect-noindex)`);
     } else if (p.isNoindex && !opts.expectNoindex) {
-      failures.push(`Route ${p.route} is NOINDEX — remove noindex before deploying`);
+      failures.push(`Route ${p.route} is NOINDEX${routeHop(p)} — remove noindex before deploying`);
     } else if (p.isNoindex) {
       notes.push(`${p.route}: noindex (declared pre-launch)`);
     }
@@ -386,6 +449,31 @@ export function buildCheckGateOptions(flags: Record<string, string | boolean>): 
   };
 }
 
+/** Flags that decide a gate verdict, in the order a hint prints them. */
+const HINT_FLAGS = [
+  'cluster', 'min-score', 'require-security-txt', 'expect', 'prelaunch', 'allow-noindex', 'stage',
+  'expect-noindex', 'only', 'min-seo', 'require-seo', 'require-email-auth', 'expect-hreflang',
+  'pages', 'pages-limit',
+] as const;
+
+/**
+ * The gate flags of this run as a command-line fragment, for the `hint` of a
+ * `check:` finding: `peep check <target> <these flags>` reproduces the verdict.
+ * Flags that shape the scan from the machine it ran on (--config, --fleet, --dns,
+ * --host) and output flags are left out. A value with a character outside
+ * `A-Za-z0-9_./:@,=-` is double-quoted.
+ */
+export function gateHintFlags(flags: Record<string, string | boolean>): string {
+  const parts: string[] = [];
+  for (const name of HINT_FLAGS) {
+    const v = flags[name];
+    if (v === undefined || v === false) continue;
+    if (v === true) parts.push(`--${name}`);
+    else parts.push(`--${name} ${/^[A-Za-z0-9_.\/:@,=-]+$/.test(v) ? v : `"${v.replace(/(["\\$\x60])/g, '\\$1')}"`}`);
+  }
+  return parts.join(' ');
+}
+
 export function securityBreakdownLines(r: ScanResult): string[] {
   return (r.security?.headers ?? []).filter((h) => h.rating !== 'good' && SCORED_SECURITY_ROWS.includes(h.name)).map((h) => `${h.rating === 'warning' ? '~' : '-'} ${h.name}: ${h.detail}`);
 }
@@ -442,7 +530,7 @@ export async function cmdCheck(
     config.fleet.clusters,
     gateOpts,
   );
-  scanResult.findings = [...(scanResult.findings ?? []), ...checkFindings(scanResult, failures)];
+  scanResult.findings = [...(scanResult.findings ?? []), ...checkFindings(scanResult, failures, gateHintFlags(flags))];
   const secScore = scanResult.security?.score ?? 0;
   const minSeoScore = gateOpts.minSeoScore;
   const expectNoindex = gateOpts.expectNoindex;
@@ -485,13 +573,20 @@ export async function cmdCheck(
       : c('green', 'CLEAN')
     : c('dim', 'n/a');
   const httpStatus = scanResult.http?.statusCode;
+  const robotsBlock = robotsBlockedAgent(scanResult);
   const indexStatus = isErrorStatus(httpStatus)
     ? c('red', `DOWN (HTTP ${httpStatus})`)
-    : scanResult.isNoindex
-      ? expectNoindex
-        ? c('green', 'NOINDEX (pre-launch, expected)')
-        : c('yellow', 'NOINDEX')
-      : c('green', 'LIVE');
+    : !scanResult.http
+      ? c('red', 'UNKNOWN (root not fetched)')
+      : scanResult.isNoindex
+        ? expectNoindex
+          ? c('green', 'NOINDEX (pre-launch, expected)')
+          : c('yellow', 'NOINDEX')
+        : robotsBlock
+          ? expectNoindex
+            ? c('green', 'BLOCKED (robots.txt, pre-launch, expected)')
+            : c('yellow', 'BLOCKED (robots.txt)')
+          : c('green', 'LIVE');
   const secStatus = scanResult.security
     ? `${c(scoreColor(secScore, securityThreshold), String(secScore))}/100`
     : c('dim', 'n/a');

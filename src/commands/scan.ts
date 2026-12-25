@@ -1,6 +1,8 @@
 import { isIP } from 'node:net';
 import { scanDomain, validateScannerNames, SELECTABLE_SCANNERS } from '../scanners/index.js';
 import { analyticsVendors } from '../scanners/analytics.js';
+import { expandScanners } from '../scanners/index.js';
+import { SEO_CHECK_NAMES } from '../scanners/seo.js';
 import type {
   PeepConfig,
   ScanResult,
@@ -95,8 +97,90 @@ export function pageRedirectNote(p: Pick<PageAudit, 'url' | 'redirectStatus' | '
   return ` → ${shown} (${p.redirectStatus})`;
 }
 
-export function dnsCaaLine(caa: string[]): string {
-  return caa.length ? `CAA: ${caa.join(', ')}` : 'CAA: none — any CA may issue certificates for this domain';
+/** The DNS block's CAA line. `inheritedFrom` is the parent name the records were found at. */
+export function dnsCaaLine(caa: string[], inheritedFrom?: string): string {
+  if (caa.length === 0) return 'CAA: none — any CA may issue certificates for this domain';
+  return inheritedFrom ? `CAA: inherited from ${inheritedFrom} — ${caa.join(', ')}` : `CAA: ${caa.join(', ')}`;
+}
+
+/** One entry per ad network name, in first-seen order, with how many scripts matched it. */
+export function adNetworkGroups(
+  ads: Array<{ name: string; isAdult: boolean }>,
+): Array<{ name: string; isAdult: boolean; count: number }> {
+  const out: Array<{ name: string; isAdult: boolean; count: number }> = [];
+  for (const ad of ads) {
+    const seen = out.find((o) => o.name === ad.name);
+    if (seen) seen.count++;
+    else out.push({ name: ad.name, isAdult: ad.isAdult, count: 1 });
+  }
+  return out;
+}
+
+/** The Assets block's Images line: inline `<svg>` elements are named apart from image files.
+ *  JSON written before `inlineSvgCount` existed prints the bare total, as before. */
+export function imagesLine(assets: { imageCount: number; ogImages: string[]; inlineSvgCount?: number }): string {
+  const svg = assets.inlineSvgCount ?? 0;
+  const parts = [`${assets.imageCount - svg} in page`];
+  if (svg > 0) parts.push(`${svg} inline SVG`);
+  if (assets.ogImages.length > 0) parts.push(`${assets.ogImages.length} OG/meta`);
+  return `Images: ${parts.join(' + ')}`;
+}
+
+/** The Assets block's JS line. Only scripts with `.js` in their URL are hashed; when the
+ *  page (html scanner) lists more scripts than that, say how many were left out. */
+export function jsFilesLine(
+  assets: { jsHashes: Array<{ url: string }> },
+  html: { scriptSources: string[] } | null,
+): string {
+  const n = assets.jsHashes.length;
+  const list = n > 0 ? ` — ${assets.jsHashes.map((h) => shortenUrl(h.url)).join(', ')}` : '';
+  const others = html ? html.scriptSources.length - n : 0;
+  const note = others > 0 ? `; ${others} more script(s) without a .js name are not hashed` : '';
+  return `JS files: ${n}${list}${note}`;
+}
+
+/** Analytics block: DNS verification ids come from the dns scanner — say so when `--only` left it out. */
+export function dnsIdsNote(result: Pick<ScanResult, 'dns'>, only?: string[]): string | null {
+  if (!only || result.dns || expandScanners(only).includes('dns')) return null;
+  return 'DNS verification IDs not evaluated (dns excluded by --only)';
+}
+
+/** Security block: the identifier sources (html, dns, robots) that `--only` left out. */
+export function identifiersNote(result: Pick<ScanResult, 'html' | 'dns' | 'robots'>, only?: string[]): string | null {
+  if (!only) return null;
+  const selected = expandScanners(only);
+  const missing = (['html', 'dns', 'robots'] as const).filter((s) => !result[s] && !selected.includes(s));
+  return missing.length > 0 ? `identifiers from ${missing.join(', ')} not evaluated (excluded by --only)` : null;
+}
+
+/** Names of the SEO checks a partial run neither scored nor skipped on purpose. */
+export function seoNotEvaluated(seo: Pick<SeoResult, 'checks' | 'skipped'>): string[] {
+  const seen = new Set<string>([...seo.checks.map((ch) => ch.name), ...(seo.skipped ?? [])]);
+  return SEO_CHECK_NAMES.filter((name) => !seen.has(name));
+}
+
+/** `headers/SEO from final URL <url>` when the graded response came from another host than
+ *  the one scanned (a `www` that redirects to the apex). null when the hosts match or the
+ *  http result was not kept. */
+export function finalUrlNote(result: { url: string; http: { finalUrl: string | null } | null }): string | null {
+  const finalUrl = result.http?.finalUrl;
+  if (!finalUrl) return null;
+  try {
+    if (new URL(finalUrl).host.toLowerCase() === new URL(result.url).host.toLowerCase()) return null;
+  } catch {
+    return null;
+  }
+  return `headers/SEO from final URL ${finalUrl}`;
+}
+
+/** Echo of `--host` and `--dns`: which name the request presented and which resolver answered. */
+export function overrideLines(scanning: { hostOverride?: string; dnsServer?: string }, domain: string): string[] {
+  const lines: string[] = [];
+  if (scanning.hostOverride) {
+    lines.push(`Host: ${scanning.hostOverride} (--host) — sent as TLS SNI and HTTP Host; DNS records are those of ${domain}`);
+  }
+  if (scanning.dnsServer) lines.push(`Resolver: ${scanning.dnsServer} (--dns)`);
+  return lines;
 }
 
 /** The DNS block's MX line: exchanges with priority, a null MX said as such, or `MX: none`. */
@@ -319,7 +403,7 @@ export function briefLines(r: ScanResult): string[] {
   return [header, ...details];
 }
 
-function printScanResult(
+export function printScanResult(
   result: ScanResult,
   config: PeepConfig,
   verbose = false,
@@ -333,6 +417,8 @@ function printScanResult(
   }
 
   console.log('');
+
+  for (const line of overrideLines(config.scanning, result.domain)) console.log(`  ${line}`);
 
   // Error response (prominent) — everything below reflects the error page,
   // not the site: security score is Cloudflare's, SEO is 0, content is empty.
@@ -372,7 +458,7 @@ function printScanResult(
     if (result.dns.ns.length) console.log(`    NS: ${result.dns.ns.join(', ')}`);
     if (result.dns.txt.length) console.log(`    TXT: ${result.dns.txt.join(', ')}`);
     if (result.dns.cname.length) console.log(`    CNAME: ${result.dns.cname.join(', ')}`);
-    if (result.dns.caa?.length) console.log(`    ${dnsCaaLine(result.dns.caa)}`);
+    if (result.dns.caa?.length) console.log(`    ${dnsCaaLine(result.dns.caa, result.dns.caaInheritedFrom)}`);
     else if (!dnsSectionNote(result.domain)) console.log(`    ${c('yellow', '~')} ${dnsCaaLine([])}`);
     const email = emailAuthChecks(result.dns, hasNoRegistrableDomain(result));
     if (email) {
@@ -541,6 +627,8 @@ function printScanResult(
       console.log(c('bold', '  Analytics / Tracking'));
       console.log(`    ${c('dim', '(none detected)')}`);
     }
+    const idsNote = dnsIdsNote(result, only);
+    if (idsNote) console.log(`    ${c('dim', idsNote)}`);
   }
 
   // Assets
@@ -557,16 +645,12 @@ function printScanResult(
     console.log(
       `    CSS files: ${result.assets.cssHashes.length}${result.assets.cssHashes.length > 0 ? ` — ${result.assets.cssHashes.map((h) => shortenUrl(h.url)).join(', ')}` : ''}`,
     );
-    console.log(
-      `    JS files: ${result.assets.jsHashes.length}${result.assets.jsHashes.length > 0 ? ` — ${result.assets.jsHashes.map((h) => shortenUrl(h.url)).join(', ')}` : ''}`,
-    );
+    console.log(`    ${jsFilesLine(result.assets, result.html)}`);
     if (result.assets.fontFamilies.length)
       console.log(`    Fonts: ${result.assets.fontFamilies.join(', ')}`);
     if (result.assets.fontSources.length)
       console.log(`    Font files: ${result.assets.fontSources.map(shortenUrl).join(', ')}`);
-    console.log(
-      `    Images: ${result.assets.imageCount} in page${result.assets.ogImages.length > 0 ? ` + ${result.assets.ogImages.length} OG/meta` : ''}`,
-    );
+    console.log(`    ${imagesLine(result.assets)}`);
     if (result.assets.ogImages.length > 0) {
       for (const img of result.assets.ogImages) {
         console.log(`      ${c('dim', shortenUrl(img))}`);
@@ -586,8 +670,12 @@ function printScanResult(
       `    robots.txt: ${fileState('/robots.txt', !!result.robots.robotsTxt)}${result.robots.robotsTxtHash ? ` (hash: ${result.robots.robotsTxtHash})` : ''}${formatRobotsSummary(result.robots.robotsSummary)}`,
     );
     const sitemapText = sitemapStateText(result.robots);
+    // --pages all read its routes from here; said when it is not one of the named URLs (a local scan rebases them).
+    const sitemapRead = result.robots.sitemapReadUrl && !result.robots.sitemapUrls.includes(result.robots.sitemapReadUrl)
+      ? ` ${c('dim', `(read for --pages all: ${result.robots.sitemapReadUrl})`)}`
+      : '';
     console.log(
-      `    Sitemap: ${c(sitemapText === 'present' ? 'green' : sitemapText === 'absent' ? 'dim' : 'yellow', sitemapText)}${result.robots.sitemapUrls.length ? ` — ${result.robots.sitemapUrls.join(', ')}` : ''}`,
+      `    Sitemap: ${c(sitemapText === 'present' ? 'green' : sitemapText === 'absent' ? 'dim' : 'yellow', sitemapText)}${result.robots.sitemapUrls.length ? ` — ${result.robots.sitemapUrls.join(', ')}` : ''}${sitemapRead}`,
     );
     const adsFacts =
       result.robots.adsTxt && result.robots.adsTxtPubIds.length
@@ -612,6 +700,8 @@ function printScanResult(
       c('bold', '  Security Headers') +
         ` ${c(scoreColor(result.security.score), `(${result.security.score}/100)`)}`,
     );
+    const headersFrom = finalUrlNote(result);
+    if (headersFrom) console.log(`    ${c('dim', headersFrom)}`);
     for (const h of result.security.headers) {
       const icon =
         h.rating === 'good'
@@ -636,6 +726,8 @@ function printScanResult(
     if (result.exposedIdentifiers?.length) {
       console.log(`    ${c('yellow', '◆')} Exposed identifiers: ${formatExposedIdentifiers(result.exposedIdentifiers)}`);
     }
+    const idSourcesNote = identifiersNote(result, only);
+    if (idSourcesNote) console.log(`    ${c('dim', idSourcesNote)}`);
   }
 
   // SEO
@@ -651,6 +743,10 @@ function printScanResult(
       ? ` ${c('dim', '— noindex: meta description/canonical/hreflang/JSON-LD not scored')}`
       : '';
     console.log(`  ${c(color, headline)}${noindexNote}`);
+    const seoFrom = finalUrlNote(result);
+    if (seoFrom) console.log(`    ${c('dim', seoFrom)}`);
+    const seoMissing = headline.includes('(partial)') ? seoNotEvaluated(result.seo) : [];
+    if (seoMissing.length > 0) console.log(`    ${c('dim', `not evaluated: ${seoMissing.join(', ')}`)}`);
     for (const check of result.seo.checks) {
       const icon =
         check.rating === 'good'
@@ -700,10 +796,11 @@ function printScanResult(
     }
 
     if (cls.adNetworks.length > 0) {
-      console.log(`    Ad networks (${cls.adNetworks.length}):`);
-      for (const a of cls.adNetworks) {
+      const groups = adNetworkGroups(cls.adNetworks);
+      console.log(`    Ad networks (${groups.length}):`);
+      for (const a of groups) {
         const adultTag = a.isAdult ? c('red', ' [ADULT]') : '';
-        console.log(`      ${a.name}${adultTag}`);
+        console.log(`      ${a.name}${a.count > 1 ? ` ×${a.count}` : ''}${adultTag}`);
       }
     }
   }
@@ -716,6 +813,10 @@ function printScanResult(
         console.log(
           `    ${c('yellow', p.route)}${pageRedirectNote(p)} — ${c('red', p.statusCode ? `HTTP ${p.statusCode}` : 'unreachable')}`,
         );
+        continue;
+      }
+      if (p.notAudited) {
+        console.log(`    ${c('cyan', p.route)}${pageRedirectNote(p)} — ${c('dim', `(${p.notAudited}, not audited)`)}`);
         continue;
       }
       const seoStr = p.seoScore !== null ? c(scoreColor(p.seoScore), pageSeoLabel(p)) : 'SEO n/a';

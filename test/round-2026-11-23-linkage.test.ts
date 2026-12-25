@@ -172,14 +172,14 @@ const TRIO = {
 };
 const site = (domain: string, headers: Record<string, string>) => scan(domain, { http: http(headers) });
 
-test('header policy: same Permissions-Policy, CSP skeleton and COOP/COEP/CORP on two sites → shared-header-policy (medium)', () => {
+test('header policy: same Permissions-Policy, CSP policy and COOP/COEP/CORP on two sites → shared-header-policy (medium)', () => {
   const a = site('a.example', { 'permissions-policy': PP_A, 'content-security-policy': csp('a.example', 'r4nd0mA'), ...TRIO });
   const b = site('b.example', { 'permissions-policy': PP_B, 'content-security-policy': csp('b.example', 'r4nd0mB'), ...TRIO });
   const { findings, matrix } = computeCorrelation([a, b], {});
   const f = byType(findings, 'shared-header-policy');
   assert.ok(f, 'expected shared-header-policy');
   assert.equal(f.severity, 'medium');
-  assert.equal(f.detail, 'Same security-header policy: Permissions-Policy (6 directives), CSP skeleton (6 directives), COOP/COEP/CORP (same-origin / credentialless / same-origin)');
+  assert.equal(f.detail, 'Same security-header policy: Permissions-Policy (6 directives), CSP policy (6 directives), COOP/COEP/CORP (same-origin / credentialless / same-origin)');
   assert.equal(matrix['a.example']['b.example'], 12, '+4 per matching part');
 });
 

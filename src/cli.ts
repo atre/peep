@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import type { CliArgs } from './types.js';
 
@@ -20,13 +21,107 @@ export function exitCodeFor(err: unknown): number {
   return err instanceof UsageError ? EXIT_USAGE : 1;
 }
 
-/** Flags a command cannot honour are refused, never ignored. Run right after parseArgs. */
-export function validateCommandFlags(command: string, flags: Record<string, string | boolean>): void {
+/** What validateCommandFlags needs beyond the flags: the positionals as typed and the scanner names --only accepts. */
+export interface FlagContext {
+  positionals?: readonly string[];
+  scanners?: readonly string[];
+}
+
+/** How a parsed flag key is shown back to the user. */
+function showFlag(key: string): string {
+  if (FLAG_ALIASES[key]) return FLAG_ALIASES[key];
+  return key.length === 1 ? `-${key}` : `--${key}`;
+}
+
+/** The commands that read a parsed flag key, or null for a flag peep does not know. */
+function flagCommands(key: string): readonly string[] | null {
+  return FLAG_COMMANDS[FLAG_ALIASES[key] ?? `--${key}`] ?? null;
+}
+
+/** `--dns` takes what dns.Resolver.setServers takes: an IP, `ip:port` or `[ipv6]:port`. */
+function isDnsServer(value: string): boolean {
+  if (isIP(value) !== 0) return true;
+  const m = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(value) ?? /^([^:]+):\d{1,5}$/.exec(value);
+  return m !== null && isIP(m[1]) !== 0;
+}
+
+/**
+ * Flags a command cannot honour are refused, never ignored. Run right after parseArgs.
+ * Refused with a UsageError (exit 64): an unknown command, a flag peep does not know, a flag
+ * the running command does not read, a value flag with no value, and a value outside what the
+ * flag accepts. `--only` is rewritten in place without its empty entries.
+ */
+export function validateCommandFlags(command: string, flags: Record<string, string | boolean>, ctx: FlagContext = {}): void {
+  if (command === 'help' || command === 'version') return;
+  if (!(COMMANDS as readonly string[]).includes(command)) {
+    throw new UsageError(`unknown command: ${command} (known: ${COMMANDS.join(', ')})`);
+  }
   if (command === 'report' && flags.format === 'json') {
     throw new UsageError(
       'report has no JSON output on stdout — use "peep report --out <file>.json" (scans + correlation), "peep correlate -j" (correlation) or "peep fleet -j" (scans + gate rollup)',
     );
   }
+  for (const key of Object.keys(flags)) {
+    if (key === 'help') continue;
+    const commands = flagCommands(key);
+    if (!commands) {
+      throw new UsageError(`unknown flag: ${showFlag(key)} — "peep ${command} --help" lists the flags ${command} reads`);
+    }
+    // `report -f text` states the default; only its JSON form is refused (above).
+    const reportText = command === 'report' && key === 'format' && flags.format === 'text';
+    if (!reportText && !commands.includes(command)) {
+      throw new UsageError(`${showFlag(key)} is not a flag of peep ${command} (it works on: ${commands.join(', ')})`);
+    }
+    if (BOOLEAN_FLAGS.has(key) && flags[key] !== true) {
+      throw new UsageError(`${showFlag(key)} takes no value`);
+    }
+    // A bare --expect-noindex keeps the message of buildCheckGateOptions: it names the flag the user meant.
+    if (VALUE_FLAGS.has(key) && key !== 'expect-noindex' && (flags[key] === true || flags[key] === '')) {
+      throw new UsageError(`${showFlag(key)} needs a value`);
+    }
+  }
+  if (typeof flags.format === 'string' && flags.format !== 'text' && flags.format !== 'json') {
+    throw new UsageError(`invalid --format: ${flags.format} — expected text or json`);
+  }
+  if (typeof flags.only === 'string') {
+    const names = flags.only.split(',').map((n) => n.trim()).filter((n) => n !== '');
+    if (names.length === 0) throw new UsageError('--only needs a value');
+    const unknown = ctx.scanners ? names.filter((n) => !ctx.scanners!.includes(n)) : [];
+    if (unknown.length > 0) {
+      throw new UsageError(`unknown scanner(s) in --only: ${unknown.join(', ')} (known: ${ctx.scanners!.join(', ')})`);
+    }
+    flags.only = names.join(',');
+  }
+  if (typeof flags.dns === 'string' && !isDnsServer(flags.dns)) {
+    throw new UsageError(`invalid --dns: ${flags.dns} — expected an IP address, e.g. 1.1.1.1`);
+  }
+  if (typeof flags.expect === 'string' && flags.expect.toLowerCase() !== 'noindex') {
+    throw new UsageError(`unknown --expect value: ${flags.expect} (only "noindex" is supported)`);
+  }
+  if (typeof flags['pages-limit'] === 'string' && !/^[1-9]\d*$/.test(flags['pages-limit'])) {
+    throw new UsageError(`invalid --pages-limit: ${flags['pages-limit']} — expected a whole number above 0`);
+  }
+  const positionals = ctx.positionals ?? [];
+  if (positionals.some((p) => p.trim() === '')) {
+    throw new UsageError(`empty argument — a ${command === 'diff' ? 'file name' : 'domain'} is an empty string`);
+  }
+  if (command === 'diff' && positionals.length > 2) {
+    throw new UsageError(`diff takes two files — got ${positionals.length}: ${positionals.join(', ')}`);
+  }
+}
+
+/**
+ * `--cluster` names the cluster the gate judges the site as. Run after loadConfig: accepted are a
+ * name that starts with "clean" or "adult" (the prefix rule of isAdultCluster) and any cluster
+ * the loaded config defines. Anything else used to be judged as a clean cluster without a word.
+ */
+export function validateClusterFlag(flags: Record<string, string | boolean>, configured: readonly string[]): void {
+  const value = flags.cluster;
+  if (typeof value !== 'string') return;
+  const name = value.trim().toLowerCase();
+  if (name.startsWith('clean') || name.startsWith('adult') || configured.includes(value)) return;
+  const fromConfig = configured.length > 0 ? `, or a cluster of the config (${configured.join(', ')})` : '';
+  throw new UsageError(`unknown --cluster value: ${value} — expected a name that starts with "clean" or "adult"${fromConfig}`);
 }
 
 /**
@@ -54,6 +149,15 @@ const BOOLEAN_FLAGS = new Set([
 /** Short flags that never take a value (mirrors BOOLEAN_FLAGS after shortMap expansion). */
 const BOOLEAN_SHORT = new Set(['j', 'q', 'v']);
 
+/** Long flags that take a value: the next token is the value, whatever it looks like (an empty string, a negative number, a command name). */
+const VALUE_FLAGS = new Set([
+  'format', 'out', 'config', 'only', 'pages', 'pages-limit', 'cluster', 'min-score', 'min-seo', 'require-seo',
+  'expect-hreflang', 'expect-noindex', 'expect', 'stage', 'dns', 'lang', 'host', 'fleet',
+]);
+
+/** Parsed flag keys whose FLAG_COMMANDS row is not `--<key>`. */
+const FLAG_ALIASES: Record<string, string> = { verbose: '-v', quiet: '-q' };
+
 export function parseArgs(argv: string[]): CliArgs {
   const args = argv.slice(2);
   // `peep --version` / `-v` == `peep version`; `--help` == `help` (fleet contract: --version works)
@@ -76,9 +180,9 @@ export function parseArgs(argv: string[]): CliArgs {
       } else if (BOOLEAN_FLAGS.has(key)) {
         // Never consumes the next token, so a following domain stays a domain
         flags[key] = true;
-      } else if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
+      } else if (i + 1 < args.length && (!args[i + 1].startsWith('-') || /^-\d/.test(args[i + 1]))) {
         const next = args[i + 1];
-        if (next && !COMMANDS.includes(next as any)) {
+        if (VALUE_FLAGS.has(key) || (next && !COMMANDS.includes(next as any))) {
           flags[key] = next;
           i++;
         } else {
@@ -136,10 +240,13 @@ const FLAGS_HELP = `FLAGS
   --json, -j             Shorthand for --format json (fleet-standard spelling)
   --out, -o <file>       Write output to file (scan/classify: always JSON;
                           correlate/report: .json → JSON, else text report)
-  --config, -c <path>    Custom .peeprc config path
-  --only <scanners>      Comma-separated scanner list to run (scan, fleet, check).
+  --config, -c <path>    Custom .peeprc config path (must exist and hold only known keys with usable values, else exit 64)
+  --only <scanners>      Comma-separated scanner list to run (scan, fleet,
+                          correlate, report, check). An unknown name is a
+                          usage error.
                           An explicit "whois" here overrides whoisEnabled=false.
-  --skip-whois           Skip WHOIS lookups (slow)
+  --skip-whois           Skip WHOIS lookups (slow). check skips them anyway,
+                          unless --only names whois.
   --skip-assets          Skip asset fetching (favicon/CSS/JS downloads)
   --hash-content         Fetch and hash CSS/JS file content (on by default)
   --skip-content-hash    Skip CSS/JS content hashing (URL-only fingerprinting)
@@ -163,7 +270,8 @@ const FLAGS_HELP = `FLAGS
                           per domain — missing/bad checks, HTTP errors,
                           NOINDEX, scan errors. No good/warning lines.
                           Implies -q. Works on scan/check/fleet.
-  --cluster <name>       Cluster context for check/fleet gate (clean|adult)
+  --cluster <name>       Cluster context for check/fleet gate: a name starting
+                          with clean or adult, or a cluster of the config
   --min-score <n>        Minimum security score for check/fleet gate (default: 50)
   --require-security-txt Fail check/fleet gate if security.txt is absent
   --require-email-auth   check/fleet: fail unless SPF (-all/~all) and DMARC
@@ -188,7 +296,8 @@ const FLAGS_HELP = `FLAGS
                           deliberately kept noindex until go-live. Must be
                           passed explicitly every time — never a .peeprc
                           default — so it can't mask a forgotten noindex
-                          after launch.
+                          after launch. Only "noindex" is accepted — anything
+                          else is a usage error.
   --stage pre-launch     check/fleet: alias for --expect noindex. Only
                           "pre-launch" is accepted — anything else is a
                           fatal error, not a silent no-op.
@@ -210,14 +319,15 @@ const FLAGS_HELP = `FLAGS
                           literal target URL/domain — scan a preview URL
                           (e.g. pr-123.vercel.app) and get TLS/security
                           results as if it were the real domain. Independent
-                          of an explicit http:// target (which skips TLS
-                          entirely — see below): usable on any https scan.
+                          of an explicit http:// target (scanned over plain
+                          HTTP, TLS skipped): usable on any https scan.
   --fleet <path>          Read domains/pages from a fleet.yaml (default:
                           ./fleet.yaml if present) — schema shared with
                           looksy/texter/trusty: domains: [...], pages: [...],
                           locales: [...], viewports: [...] (peep uses only
                           domains + pages). An explicit .peeprc domains list
-                          always wins; --pages always wins over fleet.yaml.`;
+                          always wins; --pages always wins over fleet.yaml.
+                          An explicit path must exist and name a domain (exit 64).`;
 
 const USAGE_LINES: Record<string, string> = {
   scan: 'Usage: peep scan <domain...> [flags]   Full fingerprint report for one or more domains',
@@ -244,13 +354,13 @@ export const FLAG_COMMANDS: Record<string, readonly string[]> = {
   '--out': ['scan', 'classify', 'correlate', 'report'],
   '--config': SCANNING_COMMANDS,
   '--only': PAGES_FLAG_COMMANDS,
-  '--skip-whois': ['scan', 'fleet', 'correlate', 'report'],
+  '--skip-whois': ['scan', 'fleet', 'correlate', 'report', 'check'],
   '--skip-assets': ['scan', 'fleet', 'correlate', 'report'],
   '--hash-content': ['scan', 'fleet', 'correlate'],
   '--skip-content-hash': ['scan', 'fleet', 'correlate'],
   '--pages': PAGES_FLAG_COMMANDS,
   '--pages-limit': PAGES_FLAG_COMMANDS,
-  '-v': ['check', 'fleet', 'correlate'],
+  '-v': ['check', 'fleet', 'correlate', 'report'],
   '-q': ['scan', 'fleet', 'correlate'],
   '--brief': ['scan', 'check', 'fleet'],
   '--cluster': GATE_COMMANDS,
@@ -263,6 +373,8 @@ export const FLAG_COMMANDS: Record<string, readonly string[]> = {
   '--expect-noindex': GATE_COMMANDS,
   '--expect': GATE_COMMANDS,
   '--stage': GATE_COMMANDS,
+  '--prelaunch': GATE_COMMANDS,
+  '--allow-noindex': GATE_COMMANDS,
   '--dns': SCANNING_COMMANDS,
   '--lang': SCANNING_COMMANDS,
   '--host': SCANNING_COMMANDS,
@@ -345,8 +457,10 @@ EXIT CODES
   0  All clear
   1  Warnings — isolation score below correlationWarning threshold, or check failed
   2  Critical — shared tracking IDs, cross-cluster violations
-  64 Usage error — invalid flag value, unknown check name, missing argument,
-     --config file missing or unparsable. The command did not run.
+  64 Usage error — unknown command, unknown flag, a flag the command does not
+     read, a flag with no value or an invalid one, unknown check or scanner
+     name, missing argument, --config file missing or unparsable. The command
+     did not run.
 
   Only check is a deploy gate. scan and fleet (text or -j) exit 0 even when
   deploy gates or scanners fail (scan exits 2 only for adult content on a clean

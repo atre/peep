@@ -333,7 +333,8 @@ test('regression guard — cmdClassify: an alias that is a clean-cluster violati
     const r = await runCommand(() => cmdClassify([p.alias, p.site], config, {}));
     assert.equal(r.code, 2, r.out);
     assert.ok(new RegExp(`VIOLATION\\s+${p.alias.replace(/\./g, '\\.')}\\s`).test(r.out), r.out);
-    assert.ok(r.out.includes('1 violation(s)'), r.out);
+    // 2, not 1: clusters are configured, so the unclustered target host counts as clean too (round 2026-12-25, lane L2)
+    assert.ok(r.out.includes('2 violation(s)'), r.out);
   } finally { await p.close(); }
 });
 

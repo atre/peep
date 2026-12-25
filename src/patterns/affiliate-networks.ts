@@ -136,6 +136,11 @@ export const AFFILIATE_NETWORKS: AffiliatePattern[] = [
     patterns: [/flexoffers\.com/i, /track\.flexlinkspro\.com/i],
     isAdult: false,
   },
+  {
+    name: 'Skimlinks',
+    patterns: [/go\.skimresources\.com/i],
+    isAdult: false,
+  },
 ];
 
 // Internal redirect patterns (site's own affiliate redirects)
