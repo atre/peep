@@ -112,9 +112,9 @@ test('isRootAudit: another path, query, host or scheme is not the root', () => {
   assert.equal(isRootAudit({ route: 'HTTPS://A.example:443/', url: 'HTTPS://A.example:443/' }, site_), true);
 });
 
-test('a check hint carries --host and --dns (they change which server answers), not --config or --fleet', () => {
+test('a check hint carries --host and --dns (they change which server answers), and --config and --fleet as typed', () => {
   const hint = gateHintFlags({ 'min-score': '0', host: 'prod.example', dns: '192.0.2.1', config: '/Users/u/c.json', fleet: 'fleet.yaml' });
   assert.match(hint, /--host prod\.example/);
   assert.match(hint, /--dns 192\.0\.2\.1/);
-  assert.doesNotMatch(hint, /--config|--fleet/);
+  assert.match(hint, /--config \/Users\/u\/c\.json --fleet fleet\.yaml$/);
 });

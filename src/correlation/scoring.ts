@@ -1,11 +1,11 @@
-import type { CorrelationFinding, CorrelationReport, ScanResult } from '../types.js';
-import { describeHttpStatus, isErrorStatus } from '../utils.js';
+import type { AlsoCounted, CorrelationFinding, CorrelationReport, ScanResult, SiteAlias } from '../types.js';
+import { describeHttpStatus, isAdultCluster, isErrorStatus } from '../utils.js';
 
 export function buildReport(
   results: ScanResult[],
   findings: CorrelationFinding[],
   matrix: Record<string, Record<string, number>>,
-  opts: { assetsSkipped?: boolean; contentHashSkipped?: boolean } = {},
+  opts: { assetsSkipped?: boolean; contentHashSkipped?: boolean; alsoCounted?: AlsoCounted[]; aliases?: SiteAlias[] } = {},
 ): CorrelationReport {
   const summary = { critical: 0, high: 0, medium: 0, low: 0 };
   for (const f of findings) {
@@ -25,6 +25,8 @@ export function buildReport(
     findings,
     score,
     matrix: skipped ? {} : matrix,
+    ...(!skipped && opts.alsoCounted?.length ? { alsoCounted: opts.alsoCounted } : {}),
+    ...(opts.aliases?.length ? { aliases: opts.aliases } : {}),
     summary,
     ...(skipped ? { skipped: 'single domain — correlation skipped (need ≥ 2 domains)' } : {}),
     ...(opts.assetsSkipped ? { assetsSkipped: true } : {}),
@@ -50,13 +52,13 @@ export interface CorrelationVerdict {
  *  warning threshold, 0 otherwise. A skipped correlation has no score and never fails the threshold. */
 export function correlationVerdict(report: CorrelationReport, warnThreshold: number): CorrelationVerdict {
   if (report.summary.critical > 0) {
-    return { exitCode: 2, tone: 'red', line: `Exit code 2: ${report.summary.critical} critical findings need immediate attention` };
+    return { exitCode: 2, tone: 'red', line: `Exit code 2: ${report.summary.critical} critical findings need immediate attention${cleanAdultNote(report.findings.filter((f) => f.severity === 'critical'))}` };
   }
   if (report.score === null) {
     return { exitCode: 0, tone: 'dim', line: report.skipped ?? 'correlation skipped' };
   }
   if (report.score < warnThreshold) {
-    return { exitCode: 1, tone: 'yellow', line: `Exit code 1: Isolation score ${scoreLabel(report)} below warning threshold ${warnThreshold}` };
+    return { exitCode: 1, tone: 'yellow', line: `Exit code 1: Isolation score ${scoreLabel(report)} below warning threshold ${warnThreshold}${cleanAdultNote(report.findings)}` };
   }
   const down = report.unreachable?.length ?? 0;
   return {
@@ -65,6 +67,23 @@ export function correlationVerdict(report: CorrelationReport, warnThreshold: num
     line: `Fleet isolation score: ${scoreLabel(report)} — looks good`,
     ...(down > 0 ? { caveat: ` (${down} of ${report.domains.length} sites unreachable — content-level correlation not evaluated for them)` } : {}),
   };
+}
+
+/** ` (clean↔adult: b.example is in adult-1; a.example is in no cluster, counted as clean)`: which side is
+ *  which, over all the given clean↔adult findings. '' when there is none. */
+function cleanAdultNote(findings: CorrelationFinding[]): string {
+  const marked = findings.filter((f) => f.cleanAdult);
+  if (marked.length === 0) return '';
+  const byCluster = new Map<string | null, string[]>();
+  for (const [domain, cluster] of Object.entries(Object.assign({}, ...marked.map((f) => f.clusterOf ?? {})) as Record<string, string | null>)) {
+    (byCluster.get(cluster) ?? byCluster.set(cluster, []).get(cluster)!).push(domain);
+  }
+  if (byCluster.size === 0) return ' (clean↔adult)'; // a report written before `clusterOf`
+  const adultFirst = [...byCluster].sort(([x], [y]) => Number(isAdultCluster(y)) - Number(isAdultCluster(x)));
+  return ` (clean↔adult: ${adultFirst.map(([cluster, domains]) => {
+    const names = `${domains.slice(0, 3).join(', ')}${domains.length > 3 ? ` +${domains.length - 3} more` : ''}`;
+    return `${names} ${domains.length > 1 ? 'are' : 'is'} in ${cluster ?? 'no cluster, counted as clean'}`;
+  }).join('; ')})`;
 }
 
 /** Domains whose site content was never observed (fetch error or error status). */
@@ -122,6 +141,8 @@ const COMMODITY_TYPES = new Set([
   'shared-sitemap-structure',
   'shared-sitemap-hash',
   'shared-ip-same-cluster',
+  'shared-securitytxt-shape',
+  'shared-jsonld-shape',
 ]);
 const COMMODITY_DISCOUNT = 0.4;
 
@@ -164,6 +185,8 @@ const COMMODITY_COLLAPSE_TYPES = new Set([
   'shared-robots',
   'shared-cookies',
   'shared-ip-same-cluster',
+  'shared-securitytxt-shape',
+  'shared-jsonld-shape',
 ]);
 
 // Pairwise type → its fleet-wide rollup. When the rollup already covers a group's
@@ -174,6 +197,15 @@ const ROLLUP_FOR: Record<string, string> = {
 
 const COLLAPSE_MIN_PAIRS = 3;
 const SEV_RANK: Record<string, number> = { critical: 3, high: 2, medium: 1, low: 0 };
+
+/** The shared value of a finding: `detail` without the per-pair content hashes `-v` adds to a path. */
+const sharedValue = (f: CorrelationFinding): string => f.detail.replace(/ \((?:[0-9a-f]+ ≠ [0-9a-f]+|bytes not compared)\)/g, '');
+/** `detail` without anything `-v` adds: the hashes of a path, `(hash: …)`, a hash list after the count. What `diff` compares. */
+export const plainDetail = (detail: string): string => detail
+  .replace(/ \((?:[^\s()]+ ≠ [^\s()]+|bytes not compared|hash: [^()]*)\)/g, '')
+  .replace(/( hash\(es\)): .*$/, '$1');
+/** A clean↔adult pair never disappears into the rollup of the ordinary pairs. */
+const collapseKey = (f: CorrelationFinding): string => `${f.type}\n${sharedValue(f)}\n${f.cleanAdult ? 'clean-adult' : ''}`;
 
 /**
  * Replace redundant commodity pairwise findings with a single rollup line for the
@@ -186,7 +218,7 @@ export function collapseCommodityPairwise(findings: CorrelationFinding[]): Corre
   const groups = new Map<string, CorrelationFinding[]>();
   for (const f of findings) {
     if (!COMMODITY_COLLAPSE_TYPES.has(f.type)) continue;
-    const key = `${f.type}\n${f.detail}`;
+    const key = collapseKey(f);
     (groups.get(key) ?? groups.set(key, []).get(key)!).push(f);
   }
 
@@ -205,7 +237,7 @@ export function collapseCommodityPairwise(findings: CorrelationFinding[]): Corre
   const out: CorrelationFinding[] = [];
   for (const f of findings) {
     if (!COMMODITY_COLLAPSE_TYPES.has(f.type)) { out.push(f); continue; }
-    const key = `${f.type}\n${f.detail}`;
+    const key = collapseKey(f);
     if (emitted.has(key)) continue;
     emitted.add(key);
     const group = groups.get(key)!;
@@ -214,26 +246,35 @@ export function collapseCommodityPairwise(findings: CorrelationFinding[]): Corre
     if (coveredByRollup(f.type, union)) continue;
     if (group.length < COLLAPSE_MIN_PAIRS) { out.push(...group); continue; }
 
-    const severity = group.reduce<CorrelationFinding['severity']>(
-      (m, g) => (SEV_RANK[g.severity] > SEV_RANK[m] ? g.severity : m), group[0].severity);
+    const top = group.reduce((m, g) => (SEV_RANK[g.severity] > SEV_RANK[m.severity] ? g : m), group[0]);
     out.push({
       type: f.type,
-      severity,
+      severity: top.severity,
       domains: union,
-      detail: f.detail,
+      detail: sharedValue(f),
+      ...(top.cleanAdult ? { cleanAdult: true as const } : {}),
+      ...(top.raisedFrom ? { raisedFrom: top.raisedFrom } : {}),
+      ...(top.cleanAdult ? {
+        adultDomains: union.filter((d) => group.some((g) => g.adultDomains?.includes(d))),
+        clusterOf: Object.assign({}, ...group.map((g) => g.clusterOf ?? {})) as Record<string, string | null>,
+      } : {}),
       evidence: `Fleet-wide commodity trait — shared across ${union.length} sites (collapsed from ${group.length} pairs)`,
     });
   }
   return out;
 }
 
-export function formatReportText(report: CorrelationReport): string {
+export function formatReportText(report: CorrelationReport, opts: { verbose?: boolean } = {}): string {
   const lines: string[] = [];
 
   lines.push('PEEP Fleet Correlation Report');
   lines.push('='.repeat(50));
   lines.push(`Scan time: ${report.timestamp}`);
   lines.push(`Domains: ${report.domains.length}`);
+  // Folding on a canonical rests on what the page says about itself, so the report names it.
+  for (const a of report.aliases ?? []) {
+    if (a.via === 'canonical') lines.push(`  ${a.from} → ${a.to} — alias (canonical), not compared`);
+  }
   lines.push(report.score === null ? `Isolation score: n/a — ${report.skipped ?? 'correlation skipped'}` : `Isolation score: ${scoreLabel(report)}`);
   if (report.assetsSkipped) lines.push('  assets skipped (--skip-assets) — favicon, CSS/JS and font signals not compared');
   else if (report.contentHashSkipped) lines.push('  content hashes skipped (--skip-content-hash) — CSS/JS compared by path only; a shared path may be identical or different files');
@@ -273,7 +314,7 @@ export function formatReportText(report: CorrelationReport): string {
     lines.push(`${severity.toUpperCase()} Findings`);
     lines.push('-'.repeat(30));
     for (const f of items) {
-      lines.push(`  [${f.type}] ${f.detail}`);
+      lines.push(`  [${f.type}] ${f.detail}${cleanAdultNote([f])}${f.cleanAdult && f.raisedFrom ? ` — raised from ${f.raisedFrom}` : ''}`);
       lines.push(`    Domains: ${f.domains.join(', ')}`);
       lines.push(`    Evidence: ${f.evidence}`);
       lines.push('');
@@ -295,6 +336,16 @@ export function formatReportText(report: CorrelationReport): string {
         })
         .join('');
       lines.push(row);
+    }
+    lines.push('');
+  }
+
+  if (opts.verbose && report.alsoCounted?.length) {
+    lines.push('Similarity Without A Finding');
+    lines.push('-'.repeat(30));
+    for (const p of report.alsoCounted) {
+      lines.push(`  ${p.domains.join(' ↔ ')}`);
+      for (const s of p.signals) lines.push(`    also counted: ${s.signal} (+${s.points})`);
     }
     lines.push('');
   }

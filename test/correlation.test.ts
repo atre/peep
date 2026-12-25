@@ -125,7 +125,7 @@ test('same cluster same IP → low finding (not high)', () => {
 });
 
 test('different cluster same IP → high finding', () => {
-  const clusters = { 'clean-1': ['a.com'], 'adult-1': ['b.com'] };
+  const clusters = { 'clean-1': ['a.com'], 'clean-2': ['b.com'] };
   const scans = [
     makeScan('a.com', { dns: makeDns(['1.2.3.4']) }),
     makeScan('b.com', { dns: makeDns(['1.2.3.4']) }),

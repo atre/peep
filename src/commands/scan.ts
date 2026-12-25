@@ -1,8 +1,14 @@
+import { exitAfterFlush } from '../flush.js';
 import { isIP } from 'node:net';
+import { emailPolicyLines } from '../scanners/dns.js';
+import { httpsRecordLine } from '../scanners/svcb.js';
+import { whoisExpiryLine, whoisRegionLine } from '../scanners/whois.js';
 import { scanDomain, validateScannerNames, SELECTABLE_SCANNERS } from '../scanners/index.js';
 import { analyticsVendors } from '../scanners/analytics.js';
 import { expandScanners } from '../scanners/index.js';
 import { SEO_CHECK_NAMES } from '../scanners/seo.js';
+import { softNotFoundText } from '../scanners/soft-404.js';
+import { jsonLdHintLine, jsonLdIdLines } from '../scanners/jsonld.js';
 import type {
   PeepConfig,
   ScanResult,
@@ -16,7 +22,9 @@ import type {
   Finding,
   HttpResult,
 } from '../types.js';
-import { hstsHopNote } from '../findings.js';
+import { hstsHopNote, isIgnoredHsts, withoutDeclared } from '../findings.js';
+import { headersFileLines } from '../headers-file.js';
+import { headerDriftLines } from '../header-drift.js';
 import { requireOutDir } from './correlate.js';
 import {
   c,
@@ -32,6 +40,7 @@ import {
   describeHttpStatus,
   isErrorStatus,
   emailAuthChecks,
+  type EmailAuthCheck,
   mailExchanges,
   EXPLICIT_HTTP_TARGET_SKIP_REASON,
   IP_LITERAL_SKIP_REASON,
@@ -127,7 +136,7 @@ export function imagesLine(assets: { imageCount: number; ogImages: string[]; inl
   return `Images: ${parts.join(' + ')}`;
 }
 
-/** The Assets block's JS line. Only scripts with `.js` in their URL are hashed; when the
+/** The Assets block's JS line. The site's own scripts and the `.js` ones are hashed; when the
  *  page lists more scripts than that, say how many were left out. */
 export function jsFilesLine(
   assets: { jsHashes: Array<{ url: string }>; unnamedScriptCount?: number },
@@ -135,9 +144,9 @@ export function jsFilesLine(
 ): string {
   const n = assets.jsHashes.length;
   const list = n > 0 ? ` — ${assets.jsHashes.map((h) => shortenUrl(h.url)).join(', ')}` : '';
-  // Without the html result (`--only assets`) the count the assets scanner took stands in.
-  const others = html ? html.scriptSources.length - n : assets.unnamedScriptCount ?? 0;
-  const note = others > 0 ? `; ${others} more script(s) without a .js name are not hashed` : '';
+  // The assets scanner's own count; the html result stands in when it has none.
+  const others = assets.unnamedScriptCount ?? (html ? html.scriptSources.length - n : 0);
+  const note = others > 0 ? `; ${others} more off-site script(s) without a .js name are not hashed` : '';
   return `JS files: ${n}${list}${note}`;
 }
 
@@ -153,6 +162,13 @@ export function identifiersNote(result: Pick<ScanResult, 'html' | 'dns' | 'robot
   const selected = expandScanners(only);
   const missing = (['html', 'dns', 'robots'] as const).filter((s) => !result[s] && !selected.includes(s));
   return missing.length > 0 ? `identifiers from ${missing.join(', ')} not evaluated (excluded by --only)` : null;
+}
+
+/** Security block: rows read from the page, absent when `--only` left the html scanner out. */
+export function pageRowsNote(result: Pick<ScanResult, 'html' | 'security'>, only?: string[]): string | null {
+  if (!only || result.html || expandScanners(only).includes('html')) return null;
+  const hasCsp = result.security?.headers.some((h) => h.name === 'Content-Security-Policy' && h.present) ?? false;
+  return `HTML comments${hasCsp ? ' and CSP script allowlist' : ''} not evaluated (html excluded by --only)`;
 }
 
 /** Names of the SEO checks a partial run neither scored nor skipped on purpose. */
@@ -186,19 +202,52 @@ export function overrideLines(scanning: { hostOverride?: string; dnsServer?: str
 }
 
 /** The DNS block's MX line: exchanges with priority, a null MX said as such, or `MX: none`. */
-export function dnsMxLine(mx: DnsResult['mx']): string {
+export function dnsMxLine(mx: DnsResult['mx'], mxError?: string): string {
+  if (mxError) return `MX: not evaluated (lookup failed: ${mxError})`;
   if (mx.length === 0) return 'MX: none';
   const real = mailExchanges(mx);
   if (real.length === 0) return 'MX: null MX (0 .) — accepts no mail';
   return `MX: ${real.map((m) => `${m.exchange} (${m.priority})`).join(', ')}`;
 }
 
+/** What the email block prints after `SPF: `, `DMARC: ` or `DKIM: `. A row's `detail`
+ *  also stands alone (findings, check, --brief), so it repeats what `value` says;
+ *  next to the value each fact is said once. */
+export function emailAuthText(ch: Pick<EmailAuthCheck, 'name' | 'rating' | 'value' | 'detail'>): { value: string | null; detail: string } {
+  let { value, detail } = ch;
+  // "none" adds nothing to a detail that opens with the missing record or with "not evaluated".
+  if (value === 'none') return { value: /^(?:not evaluated|no (?:SPF|DMARC|DKIM|_dmarc)) /i.test(detail) ? null : value, detail };
+  if (ch.name === 'SPF') detail = detail.replace(/^SPF (?:ends in|has) \S+(?: terminal)? — /, '');
+  if (ch.name === 'DMARC') {
+    detail = detail
+      .replace(/^p=none — /, '')
+      .replace(/^p=\w+ applies to only \d+% of mail$/, 'the policy does not cover all mail')
+      .replace(/^DMARC record present but policy is missing — malformed$/, 'malformed, the record names no policy')
+      .replace(/^DMARC record present but policy is .* — malformed$/, 'malformed policy')
+      // inherited rows: the value names the organizational domain and its policy
+      .replace(/ — \S+ sp=\S+ applies( \(RFC [^)]*\))?, /, '$1, ')
+      .replace(/ — \S+ sp=\S+ applies: /, ' — ')
+      .replace(/ — \S+ record applies but its policy is .* — malformed$/, ' — malformed policy');
+  }
+  if (ch.name === 'DKIM') {
+    const found = /^DKIM key found at selector\(s\): (.*)$/.exec(detail);
+    if (found) [value, detail] = [found[1]!, 'key found'];
+    else detail = detail.replace(/^(weak RSA key) at selector\(s\): .*? — /, '$1 — ');
+  }
+  return { value, detail };
+}
+
 /** The WHOIS block's DNSSEC line. `warn` → printed yellow behind a ⚠. States
  *  what the registry reports; both causes are named because WHOIS cannot tell
- *  "off at the DNS host" from "on, but the DS record never reached the registry". */
+ *  "off at the DNS host" from "on, but the DS record never reached the registry".
+ *  Registries spell the off state `unsigned`, `Inactive` or `no`. */
 export function whoisDnssecLine(dnssec: string, nameservers: string[]): { text: string; warn: boolean } {
-  const provider = /unsigned/i.test(dnssec) ? oneClickDnssecProvider(nameservers) : null;
-  if (!provider) return { text: `DNSSEC: ${dnssec}`, warn: false };
+  const off = /unsigned|\binactive\b|^\s*(?:no|none|not signed|disabled)\s*$/i.test(dnssec);
+  if (!off) return { text: `DNSSEC: ${dnssec}`, warn: false };
+  const provider = oneClickDnssecProvider(nameservers);
+  if (!provider) {
+    return { text: `DNSSEC: ${dnssec} at the registry — either DNSSEC is off at the DNS host, or its DS record has not reached the registry`, warn: true };
+  }
   return {
     text: `DNSSEC: ${dnssec} at the registry — if DNSSEC is already on at ${provider}, the DS record has not reached the registry; if it is off, ${provider} enables it in one click`,
     warn: true,
@@ -258,6 +307,8 @@ export async function cmdScan(
       pagesLimit,
     });
 
+    // The cluster is in the config, not in the scan: adult content in an adult* cluster is no finding.
+    result.findings = withoutDeclared(result, { cluster: getCluster(domain, config.fleet.clusters) });
     results.push(result);
 
     if (format === 'text' && !quiet) {
@@ -297,7 +348,7 @@ export async function cmdScan(
     return cluster && !isAdultCluster(cluster) && r.content.isAdult;
   });
 
-  if (hasAdultOnClean) process.exit(2);
+  if (hasAdultOnClean) await exitAfterFlush(2);
 }
 
 /**
@@ -389,7 +440,8 @@ export function briefLines(r: ScanResult): string[] {
     if (isRed(check.rating)) details.push(`  - ${check.name}: ${check.detail}`);
   }
   for (const h of gate ? [] : (r.security?.headers ?? [])) {
-    if (isRed(h.rating)) details.push(`  - ${h.name}: ${h.detail}`);
+    // an HSTS header sent over plain http is a crit finding like a missing one: --brief names it too
+    if (isRed(h.rating) || isIgnoredHsts(h)) details.push(`  - ${h.name}: ${h.detail}`);
   }
   for (const ch of emailAuthChecks(r.dns, hasNoRegistrableDomain(r)) ?? []) {
     if (isRed(ch.rating)) details.push(`  - ${ch.name}: ${ch.detail}`);
@@ -423,6 +475,7 @@ export function printScanResult(
   console.log('');
 
   for (const line of overrideLines(config.scanning, result.domain)) console.log(`  ${line}`);
+  for (const line of headersFileLines(result)) console.log(`  ${line}`);
 
   // Error response (prominent) — everything below reflects the error page,
   // not the site: security score is Cloudflare's, SEO is 0, content is empty.
@@ -458,12 +511,14 @@ export function printScanResult(
     if (ipNote) console.log(`    ${c('dim', ipNote)}`);
     if (result.dns.a.length) console.log(`    A:  ${result.dns.a.join(', ')}`);
     if (result.dns.aaaa.length) console.log(`    AAAA: ${result.dns.aaaa.join(', ')}`);
-    if (result.dns.mx.length || !ipNote) console.log(`    ${dnsMxLine(result.dns.mx)}`);
+    if (result.dns.mx.length || !ipNote) console.log(`    ${dnsMxLine(result.dns.mx, result.dns.mxError)}`);
     if (result.dns.ns.length) console.log(`    NS: ${result.dns.ns.join(', ')}`);
     if (result.dns.txt.length) console.log(`    TXT: ${result.dns.txt.join(', ')}`);
     if (result.dns.cname.length) console.log(`    CNAME: ${result.dns.cname.join(', ')}`);
     if (result.dns.caa?.length) console.log(`    ${dnsCaaLine(result.dns.caa, result.dns.caaInheritedFrom)}`);
     else if (!dnsSectionNote(result.domain)) console.log(`    ${c('yellow', '~')} ${dnsCaaLine([])}`);
+    const httpsLine = httpsRecordLine(result.dns.https);
+    if (httpsLine) console.log(`    ${httpsLine}`);
     const email = emailAuthChecks(result.dns, hasNoRegistrableDomain(result));
     if (email) {
       for (const e of email) {
@@ -475,9 +530,11 @@ export function printScanResult(
               : e.rating === 'missing' || e.rating === 'bad'
                 ? c('red', '-')
                 : c('yellow', '~');
-        const detail = e.rating === 'good' || e.rating === 'info' ? c('dim', e.detail) : c('yellow', e.detail);
-        console.log(`    ${icon} ${e.name}: ${e.value} ${c('dim', '—')} ${detail}`);
+        const text = emailAuthText(e);
+        const detail = e.rating === 'good' || e.rating === 'info' ? c('dim', text.detail) : c('yellow', text.detail);
+        console.log(`    ${icon} ${e.name}: ${text.value === null ? '' : `${text.value} ${c('dim', '—')} `}${detail}`);
       }
+      if (email.length) for (const line of emailPolicyLines(result.dns)) console.log(`    ${c('dim', 'i')} ${line}`);
     }
   }
 
@@ -531,12 +588,16 @@ export function printScanResult(
     console.log(c('bold', '  WHOIS'));
     if (result.whois.registrar) console.log(`    Registrar: ${result.whois.registrar}`);
     if (result.whois.createdDate) console.log(`    Created: ${result.whois.createdDate}`);
-    if (result.whois.expiryDate) console.log(`    Expires: ${result.whois.expiryDate}`);
+    if (result.whois.updatedDate) console.log(`    Updated: ${result.whois.updatedDate}`);
+    if (result.whois.expiryDate) {
+      const { text, level } = whoisExpiryLine(result.whois.expiryDate, result.whois.expiresIn);
+      console.log(`    ${level === 'ok' ? text : c(level === 'bad' ? 'red' : 'yellow', `⚠ ${text}`)}`);
+    }
     if (result.whois.nameservers.length)
       console.log(`    NS: ${result.whois.nameservers.join(', ')}`);
     if (result.whois.registrantOrg) console.log(`    Organization: ${result.whois.registrantOrg}`);
-    if (result.whois.registrantCountry)
-      console.log(`    Country: ${result.whois.registrantCountry}`);
+    const regionLine = whoisRegionLine(result.whois);
+    if (regionLine) console.log(`    ${regionLine}`);
     if (result.whois.dnssec) {
       const line = whoisDnssecLine(result.whois.dnssec, [...result.whois.nameservers, ...(result.dns?.ns ?? [])]);
       console.log(line.warn ? `    ${c('yellow', `⚠ ${line.text}`)}` : `    ${line.text}`);
@@ -654,6 +715,7 @@ export function printScanResult(
       console.log(`    Fonts: ${result.assets.fontFamilies.join(', ')}`);
     if (result.assets.fontSources.length)
       console.log(`    Font files: ${result.assets.fontSources.map(shortenUrl).join(', ')}`);
+    if (!result.security) for (const line of headerDriftLines(result.assets.headerDrift)) console.log(`    ${c('yellow', '~')} ${line}`);
     console.log(`    ${imagesLine(result.assets)}`);
     if (result.assets.ogImages.length > 0) {
       for (const img of result.assets.ogImages) {
@@ -709,7 +771,7 @@ export function printScanResult(
     for (const h of result.security.headers) {
       const icon =
         h.rating === 'good'
-          ? c('green', '+')
+          ? h.info ? c('dim', 'i') : c('green', '+')
           : h.rating === 'warning'
             ? c('yellow', '~')
             : h.rating === 'missing'
@@ -717,6 +779,7 @@ export function printScanResult(
               : c('red', '!');
       console.log(`    ${icon} ${h.name}: ${h.detail}`);
     }
+    for (const line of headerDriftLines(result.assets?.headerDrift)) console.log(`    ${c('yellow', '~')} ${line}`);
     if (result.security.reportEndpoints?.length) {
       console.log(
         `    ${c('cyan', '◆')} Report collectors (CSP/NEL): ${result.security.reportEndpoints.join(', ')}`,
@@ -730,6 +793,8 @@ export function printScanResult(
     if (result.exposedIdentifiers?.length) {
       console.log(`    ${c('yellow', '◆')} Exposed identifiers: ${formatExposedIdentifiers(result.exposedIdentifiers)}`);
     }
+    const rowsNote = pageRowsNote(result, only);
+    if (rowsNote) console.log(`    ${c('dim', rowsNote)}`);
     const idSourcesNote = identifiersNote(result, only);
     if (idSourcesNote) console.log(`    ${c('dim', idSourcesNote)}`);
   }
@@ -743,7 +808,7 @@ export function printScanResult(
         : headline.includes('(partial)')
           ? 'yellow'
           : scoreColor(result.seo.score);
-    const noindexNote = result.seo.skipped?.length
+    const noindexNote = result.isNoindex && result.seo.skipped?.length
       ? ` ${c('dim', '— noindex: meta description/canonical/hreflang/JSON-LD not scored')}`
       : '';
     console.log(`  ${c(color, headline)}${noindexNote}`);
@@ -762,6 +827,9 @@ export function printScanResult(
               : c('red', '!');
       console.log(`    ${icon} ${check.name}: ${check.detail}`);
     }
+    for (const [name, why] of Object.entries(result.seo.skipReasons ?? {})) console.log(`    ${c('dim', `i ${name}: ${why}`)}`);
+    const soft404 = softNotFoundText(result.seo.soft404);
+    if (soft404) console.log(`    ${result.seo.soft404!.intended ? c('dim', `i Soft 404: ${soft404}`) : `${c('yellow', '~')} Soft 404: ${soft404}`}`);
   }
 
   // Technology detection
@@ -830,7 +898,7 @@ export function printScanResult(
       if (p.htmlLang) console.log(`      Lang: ${p.htmlLang}`);
       if (p.canonicalUrl) console.log(`      Canonical: ${p.canonicalUrl}`);
       const hl = pageHreflangLine(p);
-      if (hl) console.log(`      ${p.hreflang.length ? hl : c('yellow', hl)}`);
+      if (hl) console.log(`      ${p.hreflang.length ? hl : c('dim', hl)}`);
       if (p.formEndpoints.length) {
         console.log(`      Form endpoints: ${p.formEndpoints.map(shortenUrl).join(', ')}`);
       }
@@ -845,7 +913,12 @@ export function printScanResult(
               : c('red', '!');
         console.log(`      ${icon} ${check.name}: ${check.detail}`);
       }
+      const soft404 = softNotFoundText(p.soft404);
+      if (soft404) console.log(`      ${p.soft404!.intended ? c('dim', `i Soft 404: ${soft404}`) : `${c('yellow', '~')} Soft 404: ${soft404}`}`);
+      const ldHint = jsonLdHintLine(p);
+      if (ldHint) console.log(`      ${c('dim', `i ${ldHint}`)}`);
     }
+    for (const l of jsonLdIdLines(result.jsonLdIds)) console.log(`    ${l.level === 'warn' ? `${c('yellow', '~')} ${l.text}` : c('dim', `i ${l.text}`)}`);
   }
 
   // Errors
@@ -870,7 +943,7 @@ export function printScanResult(
 function formatRobotsSummary(sum: RobotsTxtSummary | undefined): string {
   if (!sum) return '';
   const parts: string[] = [];
-  if (sum.blocksAll) parts.push(c('yellow', 'Disallow / (all agents)'));
+  if (sum.blocksAll) parts.push(c('yellow', 'Disallow / (User-agent: *)'));
   else if (sum.blockedAgents.length)
     parts.push(
       `blocks: ${sum.blockedAgents.slice(0, 5).join(', ')}${sum.blockedAgents.length > 5 ? ` +${sum.blockedAgents.length - 5}` : ''}`,

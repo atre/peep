@@ -3,7 +3,7 @@ import { isIP } from 'node:net';
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { DnsResult, ScanningConfig, ScanResult } from './types.js';
-import { DKIM_SELECTORS } from './scanners/dns.js';
+import { DKIM_SELECTORS, dkimKeyBits } from './scanners/dns.js';
 
 export function routeMatchesGlob(route: string, glob: string): boolean { return glob.endsWith('*') ? route.startsWith(glob.slice(0, -1)) : route === glob; }
 
@@ -270,6 +270,10 @@ export interface EmailAuthCheck {
   /** One-line human summary, e.g. `-all · include: _spf.google.com`. */
   value: string;
   detail: string;
+  /** Set when the record is absent because the host sits under a platform suffix
+   *  (`pages.dev`) whose DNS the site owner cannot edit: rated `info` (no
+   *  finding), yet still not authenticated, so `--require-email-auth` fails on it. */
+  platform?: string;
 }
 
 /** MX records that name a real exchange — a null MX (RFC 7505, `0 .`) accepts no mail and is left out. */
@@ -282,11 +286,36 @@ export function mailExchanges(mx: DnsResult['mx']): DnsResult['mx'] {
  * nothing indicates this host sends mail. Decides the DKIM rating and the
  * DMARC fix advice — it never softens a missing SPF or DMARC record.
  */
-export function sendsNoMail(dns: Pick<DnsResult, 'mx' | 'spf'>): boolean {
+export function sendsNoMail(dns: Pick<DnsResult, 'mx' | 'spf' | 'mxError' | 'txtError'>): boolean {
+  if (dns.mxError || dns.txtError) return false; // a lookup failed: unknown, not "no MX" or "no SPF"
   if (mailExchanges(dns.mx).length > 0) return false;
   if (!dns.spf) return true;
   const terms = dns.spf.raw.trim().toLowerCase().split(/\s+/).slice(1);
   return terms.length === 1 && terms[0] === '-all';
+}
+
+/** Under this size receivers ignore a DKIM key (RFC 8301 §3.2). An unknown size (not RSA, or it does not parse) is not judged. */
+const tooWeak = (bits: number | null): boolean => bits !== null && bits < 1024;
+
+/** The host has DKIM keys and receivers ignore every one of them. */
+function onlyIgnoredKeys(dns: Pick<DnsResult, 'dkim'>): boolean {
+  const keys = dns.dkim ?? [];
+  return keys.length > 0 && keys.every((d) => tooWeak(dkimKeyBits(d.raw)));
+}
+
+/**
+ * `errors[]` text for a scan in which a lookup the email verdicts depend on
+ * failed (SERVFAIL, a timeout), all of them in one entry; null when none did.
+ */
+export function emailLookupError(dns: DnsResult): string | null {
+  // A failed DKIM probe is said on the DKIM row only: the selectors are a guess and the row never
+  // gates, so one slow selector lookup must not fail `check` through a scan error.
+  const failed = ([
+    ['MX', dns.mxError], ['SPF', dns.txtError], ['DMARC', dns.dmarcError ?? dns.dmarcOrgError],
+  ] as const).flatMap(([name, code]) => (code ? [{ name, code }] : []));
+  if (failed.length === 0) return null;
+  const names = failed.map((f) => f.name).join(', ');
+  return `${names} lookup failed (${[...new Set(failed.map((f) => f.code))].join(', ')}) — ${names} records and the email verdicts that depend on them were not evaluated`;
 }
 
 /**
@@ -307,19 +336,35 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
   const out: EmailAuthCheck[] = [];
 
   // Policy a receiver applies to mail from this host when the host publishes no
-  // _dmarc record of its own: the organizational domain's sp= (default p=).
+  // _dmarc record of its own: the organizational domain's sp= (default p=). A
+  // platform suffix (pages.dev) is a public suffix: nothing is inherited from it.
   const inherited =
-    !dns.dmarc && dns.dmarcOrg
+    !dns.dmarc && dns.dmarcOrg && !dns.platform
       ? { domain: dns.dmarcOrg.domain, policy: dns.dmarcOrg.record.subdomainPolicy ?? dns.dmarcOrg.record.policy }
       : null;
   const inheritedEnforced = inherited !== null && (inherited.policy === 'reject' || inherited.policy === 'quarantine');
   const inheritedVerb = inherited?.policy === 'reject' ? 'rejected' : 'quarantined';
 
+  const platformRow = (name: 'SPF' | 'DMARC', platform: string): EmailAuthCheck => ({
+    name, rating: 'info', value: 'none', platform,
+    detail: `no ${name} record — ${platform} is a hosting platform's domain, the site owner cannot publish DNS records there; email authentication needs a custom domain`,
+  });
+
   const spf = dns.spf;
   if (!spf) {
+    // Without a mail exchange, an enforcing inherited policy makes the missing record acceptable.
+    const openPolicy = dns.dmarcOrgError ?? (inheritedEnforced ? dns.dmarcError : undefined);
     // A null MX (`0 .`) names no exchange: the host receives no mail, exactly as with no MX record.
-    if (mailExchanges(dns.mx).length === 0 && inheritedEnforced) {
+    if (dns.txtError) {
+      out.push({ name: 'SPF', rating: 'info', value: 'none', detail: `not evaluated — the TXT lookup failed (${dns.txtError}), so whether this host has an SPF record is unknown` });
+    } else if (openPolicy && !dns.platform && mailExchanges(dns.mx).length === 0) {
+      out.push({ name: 'SPF', rating: 'info', value: 'none', detail: `not evaluated — the DMARC lookup failed (${openPolicy}), so whether this host needs its own SPF record is unknown` });
+    } else if (dns.mxError && inheritedEnforced) {
+      out.push({ name: 'SPF', rating: 'info', value: 'none', detail: `not evaluated — the MX lookup failed (${dns.mxError}), so whether this host needs its own SPF record is unknown` });
+    } else if (mailExchanges(dns.mx).length === 0 && inheritedEnforced) {
       out.push({ name: 'SPF', rating: 'info', value: 'none', detail: `no MX; covered by ${inherited!.domain} DMARC sp=${inherited!.policy} — this host sends no mail and spoofed mail is ${inheritedVerb} by the organizational policy` });
+    } else if (dns.platform) {
+      out.push(platformRow('SPF', dns.platform));
     } else {
       out.push({ name: 'SPF', rating: 'missing', value: 'none', detail: 'No SPF record — any server can send mail as this domain (publish `v=spf1 -all` if the domain never sends)' });
     }
@@ -338,7 +383,13 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
   const dkim = dns.dkim ?? [];
   const dmarc = dns.dmarc;
   if (!dmarc) {
-    if (inherited) {
+    if (dns.dmarcError) {
+      out.push({ name: 'DMARC', rating: 'info', value: 'none', detail: `not evaluated — the _dmarc lookup failed (${dns.dmarcError}), so whether this host has a DMARC record is unknown` });
+    } else if (dns.platform) {
+      out.push(platformRow('DMARC', dns.platform));
+    } else if (dns.dmarcOrgError) {
+      out.push({ name: 'DMARC', rating: 'info', value: 'none', detail: `not evaluated — this host has no _dmarc record and the lookup at its organizational domain failed (${dns.dmarcOrgError}), so the policy that applies is unknown` });
+    } else if (inherited) {
       const value = `inherited from ${inherited.domain} sp=${inherited.policy ?? '?'}`;
       if (inheritedEnforced) out.push({ name: 'DMARC', rating: 'info', value, detail: `no _dmarc record on this host — ${inherited.domain} sp=${inherited.policy} applies (RFC 7489 §6.6.3), spoofed mail is ${inheritedVerb}` });
       else if (inherited.policy === 'none') out.push({ name: 'DMARC', rating: 'warning', value, detail: `no _dmarc record on this host — ${inherited.domain} sp=none applies: monitoring only, spoofed mail is still delivered` });
@@ -357,7 +408,8 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
       if (dmarc.pct !== null && dmarc.pct < 100) out.push({ name: 'DMARC', rating: 'warning', value, detail: `p=${dmarc.policy} applies to only ${dmarc.pct}% of mail` });
       else out.push({ name: 'DMARC', rating: 'good', value, detail: `spoofed mail is ${dmarc.policy === 'reject' ? 'rejected' : 'quarantined'}` });
     } else if (dmarc.policy === 'none') {
-      const dkimHint = dkim.length ? ' — DKIM present, safe to move to p=quarantine' : '';
+      const dkimHint = onlyIgnoredKeys(dns) ? ' — every DKIM key is under 1024 bits, replace the key before moving to p=quarantine'
+        : dkim.length ? ' — DKIM present, safe to move to p=quarantine' : '';
       out.push({ name: 'DMARC', rating: 'warning', value, detail: `p=none — monitoring only, spoofed mail is still delivered${dkimHint}` });
     } else {
       out.push({ name: 'DMARC', rating: 'bad', value, detail: `DMARC record present but policy is ${dmarc.policy ? `"${dmarc.policy}"` : 'missing'} — malformed` });
@@ -371,10 +423,27 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
   const spfTerms = spf ? spf.raw.trim().toLowerCase().split(/\s+/).slice(1) : [];
   const nullSender = spfTerms.length === 1 && spfTerms[0] === '-all'
     && dmarc?.policy === 'reject' && (dmarc.pct === null || dmarc.pct === 100);
-  if (dkim.length) {
-    out.push({ name: 'DKIM', rating: 'good', value: dkim.map((d) => d.selector).join(', '), detail: `DKIM key found at selector(s): ${dkim.map((d) => d.selector).join(', ')}` });
+  // A key whose size is unknown (not RSA, or it does not parse) is never called weak.
+  const dkimKeys = dkim.map((d) => ({ selector: d.selector, bits: dkimKeyBits(d.raw) }));
+  const weakKeys = dkimKeys.filter((k) => k.bits !== null && k.bits < 2048);
+  if (weakKeys.length) {
+    const broken = weakKeys.some((k) => tooWeak(k.bits));
+    out.push({
+      name: 'DKIM',
+      rating: broken ? 'bad' : 'warning',
+      value: dkimKeys.map((k) => (weakKeys.includes(k) ? `${k.selector} (${k.bits}-bit)` : k.selector)).join(', '),
+      detail: `weak RSA key at selector(s): ${weakKeys.map((k) => `${k.selector} ${k.bits}-bit`).join(', ')} — ${broken ? 'receivers ignore keys under 1024 bits' : 'use a 2048-bit key'}`,
+    });
+  } else if (dkim.length) {
+    out.push({ name: 'DKIM', rating: 'good', value: dkim.map((d) => d.selector).join(', '), detail: `DKIM key found at selector(s): ${dkimKeys.map((k) => (k.bits === null ? k.selector : `${k.selector} (${k.bits}-bit)`)).join(', ')}` });
   } else if (nullSender) {
     out.push({ name: 'DKIM', rating: 'info', value: 'none', detail: 'null-sender domain (SPF -all, DMARC p=reject) — sends no mail, DKIM not expected' });
+  } else if (dns.dkimError && !sendsNoMail(dns)) {
+    out.push({ name: 'DKIM', rating: 'info', value: 'none', detail: `not evaluated — a DKIM lookup failed (${dns.dkimError}), so whether this host has a key at the common selectors is unknown` });
+  } else if (dns.txtError && mailExchanges(dns.mx).length === 0) {
+    out.push({ name: 'DKIM', rating: 'info', value: 'none', detail: `not evaluated — the TXT lookup failed (${dns.txtError}), so whether this host sends mail is unknown` });
+  } else if (dns.mxError && sendsNoMail({ mx: [], spf: dns.spf })) {
+    out.push({ name: 'DKIM', rating: 'info', value: 'none', detail: `not evaluated — the MX lookup failed (${dns.mxError}), so whether this host sends mail is unknown` });
   } else if (sendsNoMail(dns)) {
     out.push({ name: 'DKIM', rating: 'info', value: 'none', detail: 'no MX and no SPF sender — nothing indicates this host sends mail, DKIM not expected' });
   } else {
@@ -398,11 +467,15 @@ export function emailAuthChecks(dns: DnsResult | null | undefined, explicitHttpT
 export function dmarcFixSuggestion(domain: string, r: ScanResult): string | null {
   const dmarc = r.dns?.dmarc;
   if (r.dns === undefined || r.dns === null) return null; // dns scanner didn't run
+  if (!dmarc && r.dns.platform) return null; // no record can be published there; the DMARC row says so
+  if (!dmarc && (r.dns.dmarcError || r.dns.dmarcOrgError)) return null; // the lookup failed: there may be a record
+  // Enforcing while receivers ignore every DKIM key would drop the site's own mail.
+  const fix = onlyIgnoredKeys(r.dns) ? '→ fix: replace the DKIM key, then set' : '→ fix: set';
 
   const identifiers = collectExposedIdentifiers(r);
   const bySource = (source: string) => identifiers.find((i) => i.kind === 'email' && i.source === source)?.value;
   // A guessed postmaster@<domain> is offered only when the domain has a mail exchange to receive it.
-  const rua = bySource('DNS DMARC rua') ?? bySource('security.txt Contact') ?? bySource('DNS CAA iodef') ?? bySource('HTML page')
+  const rua = bySource('DNS DMARC rua') ?? bySource('security.txt Contact') ?? bySource('DNS CAA iodef') ?? bySource('HTML mailto') ?? bySource('HTML text') ?? bySource('HTML page')
     ?? (mailExchanges(r.dns.mx).length > 0 ? `postmaster@${domain}` : null);
   const ruaTag = rua ? `; rua=mailto:${rua}` : '';
 
@@ -417,16 +490,16 @@ export function dmarcFixSuggestion(domain: string, r: ScanResult): string | null
       const what = missing.length === 3 ? 'the null-sender set' : 'the rest of the null-sender set';
       return `→ fix: ${lead} — publish ${what}: ${missing.join(' · ')}`;
     }
-    return `→ fix: set _dmarc TXT "v=DMARC1; p=quarantine${ruaTag}"`;
+    return `${fix} _dmarc TXT "v=DMARC1; p=quarantine${ruaTag}"`;
   }
   if (dmarc.policy === 'reject' || dmarc.policy === 'quarantine') {
     if (dmarc.pct !== null && dmarc.pct < 100) {
-      return `→ fix: set _dmarc TXT "v=DMARC1; p=${dmarc.policy}; pct=100${ruaTag}"`;
+      return `${fix} _dmarc TXT "v=DMARC1; p=${dmarc.policy}; pct=100${ruaTag}"`;
     }
     return null; // good — nothing to fix
   }
   // p=none, or malformed/missing p= tag — either way, quarantine is the safe next step
-  return `→ fix: set _dmarc TXT "v=DMARC1; p=quarantine${ruaTag}"`;
+  return `${fix} _dmarc TXT "v=DMARC1; p=quarantine${ruaTag}"`;
 }
 
 export interface ExposedIdentifier {
@@ -468,8 +541,8 @@ export function collectExposedIdentifiers(r: ScanResult): ExposedIdentifier[] {
     if (/^\S+@\S+$/.test(email)) add(email, 'security.txt Contact');
   }
 
-  // `html.emails` holds mailto: links and addresses in visible text alike — one label for both.
-  for (const email of r.html?.emails ?? []) add(email, 'HTML page');
+  // `HTML mailto`, `HTML text`, `HTML obfuscated`; JSON written before `emailSources` existed says only `HTML page`.
+  for (const email of r.html?.emails ?? []) for (const how of r.html?.emailSources?.[email] ?? ['page']) add(email, `HTML ${how}`);
 
   // Profile URLs — case kept, URL paths are case-sensitive
   for (const item of r.html?.jsonLd ?? []) {

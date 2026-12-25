@@ -76,15 +76,16 @@ test('B3: other missing SEO checks (Title, Canonical URL) stay crit', () => {
   assert.equal(by['seo:example.com/canonical-url'], 'crit');
 });
 
-test('B3: per-page robots.txt / sitemap missing are warn too; other per-page severities unchanged', () => {
+test('B3: robots.txt / sitemap missing on a --pages route is one warn site finding; other per-page severities unchanged', () => {
   const page: PageAudit = {
     route: '/de', url: 'https://example.com/de', statusCode: 200, ok: true, title: 't', htmlLang: 'de',
     canonicalUrl: null, isNoindex: false, hreflang: [], seoScore: 50,
     seoIssues: [missing('robots.txt'), missing('Sitemap'), missing('Canonical URL')], formEndpoints: [],
   };
   const by = sevById(scan('example.com', { pageAudits: [page] }));
-  assert.equal(by['seo:example.com/robots-txt@/de'], 'warn');
-  assert.equal(by['seo:example.com/sitemap@/de'], 'warn');
+  assert.equal(by['seo:example.com/robots-txt'], 'warn');
+  assert.equal(by['seo:example.com/sitemap'], 'warn');
+  assert.ok(!Object.keys(by).some((id) => /(robots-txt|sitemap)@/.test(id)));
   assert.equal(by['seo:example.com/canonical-url@/de'], 'crit');
 });
 

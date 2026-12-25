@@ -1,6 +1,7 @@
 import { ADULT_KEYWORDS, RTA_LABEL, META_RATING_ADULT } from '../patterns/adult-keywords.js';
 import { AFFILIATE_NETWORKS, INTERNAL_REDIRECT_PATTERNS } from '../patterns/affiliate-networks.js';
 import { AD_NETWORKS, PUSH_NETWORKS } from '../patterns/ad-networks.js';
+import { listTags } from './page-tags.js';
 import type { ContentClassification, ContentSignal, DetectedAffiliate, DetectedAd } from '../types.js';
 
 /**
@@ -252,14 +253,15 @@ function extractLinks(html: string): LinkInfo[] {
   return links;
 }
 
+/** URLs of the live external scripts. Unlike the asset scan this keeps the ones a consent
+ *  manager holds back (`type="text/plain"`, `data-src`): an ad network that waits for a
+ *  click is still the site's ad network. */
 function extractScriptSources(html: string): string[] {
-  const sources: string[] = [];
-  const re = /<script[^>]+src=['"]([^'"]+)['"]/gi;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(html)) !== null) {
-    if (match[1]) sources.push(match[1]);
-  }
-  return sources;
+  return listTags(html).flatMap((tag) => {
+    if (tag.name !== 'script' || /json/i.test(tag.attrs.get('type') ?? '')) return [];
+    const src = tag.attrs.get('src') || [...tag.attrs].find(([name, value]) => name.endsWith('-src') && value)?.[1];
+    return src ? [src] : [];
+  });
 }
 
 function extractInlineScripts(html: string): string[] {

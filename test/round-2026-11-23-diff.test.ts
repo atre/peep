@@ -184,7 +184,8 @@ test('identical snapshots diff clean, and compared.fields counts each new field 
   // The root title (compared since 0.6.1) plus twelve new fields: canonical, JSON-LD type, JSON-LD sameAs,
   // exposed email, form endpoint, exposed identifier, favicon hash, CAA, DNSSEC, WHOIS registrant, TLS issuer, TLS SAN.
   // 0.8.0 compares 18 more fields of these sections (html 6, dns 5, whois 3, assets 4): 13 + 18 = 31.
-  assert.equal(r.compared!.fields - bare.compared!.fields, 31);
+  // 0.9.0 adds the WHOIS registrant country: 32.
+  assert.equal(r.compared!.fields - bare.compared!.fields, 32);
   assert.deepEqual(skippedOf(r), []);
 });
 

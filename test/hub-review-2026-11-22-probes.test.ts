@@ -17,7 +17,9 @@ import { wellKnownState } from '../src/commands/scan.js';
 import { classifyCheckFailure } from '../src/utils.js';
 import type { ScanningConfig } from '../src/types.js';
 
-const TIMEOUT = 150;
+// 150 ms was also the budget of every request that should ANSWER: under a loaded suite a loopback
+// 404 missed it and read as a timeout (red in 2-4 of 12 runs). 800 ms keeps the hang cases short.
+const TIMEOUT = 800;
 const config: ScanningConfig = {
   concurrency: 1, timeout: TIMEOUT, userAgent: 'test', followRedirects: true, whoisEnabled: false, hashContent: false,
 };
@@ -156,7 +158,7 @@ test('raw (--host) path: req timeout error names the duration too', async () => 
   try {
     await assert.rejects(scanHttp(s.target, { ...httpConfig, hostOverride: 'preview.example.test' }), (e: Error) => {
       assert.ok(e instanceof HttpTimeoutError);
-      assert.match(e.message, /timed out after 0\.15s/);
+      assert.match(e.message, new RegExp(`timed out after ${formatSeconds(TIMEOUT).replace('.', '\\.')}`));
       return true;
     });
   } finally { await s.close(); }
@@ -199,7 +201,7 @@ test('https timeout → http fallback also hangs: error is the https timeout, bo
     await assert.rejects(scanHttp(s.target, config), (e: Error) => {
       assert.ok(e instanceof HttpTimeoutError);
       assert.equal(e.url, `https://${s.target}`);
-      assert.match(e.message, /timed out after 0\.15s/);
+      assert.match(e.message, new RegExp(`timed out after ${formatSeconds(TIMEOUT).replace('.', '\\.')}`));
       return true;
     });
     assert.ok(Date.now() - start < TIMEOUT * 2 + 1500, `took ${Date.now() - start} ms`);
@@ -222,7 +224,7 @@ test('scan: http timeout with no TLS → timeout wording, no handshake note', as
     assert.equal(r.tls, null);
     const httpErr = r.errors.find((e) => e.scanner === 'http');
     assert.ok(httpErr, JSON.stringify(r.errors));
-    assert.match(httpErr.error, /timed out after 0\.15s/);
+    assert.match(httpErr.error, new RegExp(`timed out after ${formatSeconds(TIMEOUT).replace('.', '\\.')}`));
     assert.doesNotMatch(httpErr.error, /TLS handshake/);
   } finally { await s.close(); }
 });

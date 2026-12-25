@@ -1,8 +1,9 @@
+import { exitAfterFlush } from '../flush.js';
 import { scanDomain } from '../scanners/index.js';
 import { mapConcurrent } from '../concurrency.js';
 import type { PeepConfig, OutputFormat } from '../types.js';
 import { c, severityColor, getCluster, writeOutputFile, isAdultCluster, describeHttpStatus, isErrorStatus } from '../utils.js';
-import { collapseRedirectAliases, requireOutDir } from './correlate.js';
+import { aliasLabel, collapseRedirectAliases, requireOutDir } from './correlate.js';
 import { EXIT_USAGE } from '../cli.js';
 
 /** True when a site's content breaks its cluster's class. With clusters configured, a site in no
@@ -23,6 +24,13 @@ export function classifyVerdictLine(violations: number, clustersConfigured: bool
 /** What stands in brackets after CLEAN / ADULT: the number, what it measures and the threshold it is judged against. */
 export function classifyScoreLabel(adultScore: number, threshold: number): string {
   return `adult score ${adultScore}, threshold ${threshold}`;
+}
+
+/** A site of an adult* cluster that scores exactly 0 is the other half-configured case. Null when there is nothing to say. */
+export function adultZeroWarning(cluster: string | null, adultScore: number): string | null {
+  return isAdultCluster(cluster) && adultScore === 0
+    ? 'adult cluster site scores 0 — scan blocked, age gate, or wrong cluster?'
+    : null;
 }
 
 export async function cmdClassify(
@@ -51,12 +59,14 @@ export async function cmdClassify(
       adultScoreThreshold: config.thresholds.adultScore,
       skipWhois: true,
       skipAssets: true,
-      only: ['http', 'content', 'analytics'],
+      only: ['http', 'html', 'content', 'analytics'], // html: the canonical names a preview host's site
     });
   });
 
-  // A host that redirects to another scanned host (www → apex) is the same site.
-  const aliasOf = new Map(collapseRedirectAliases(results).aliases.map((a) => [a.from, a.to]));
+  // A host that redirects to another scanned host (www → apex), or names it as canonical, is the same site.
+  const aliasOf = new Map(collapseRedirectAliases(results, config.fleet.clusters).aliases.map((a) => [a.from, a]));
+  const zeroWarning = (r: (typeof results)[number]): string | null =>
+    r.content && !aliasOf.has(r.domain) ? adultZeroWarning(getCluster(r.domain, config.fleet.clusters), r.content.adultScore) : null;
 
   // classify only has a structured (JSON) serialization, used for both --out and -j
   const output = results.map((r) => ({
@@ -72,7 +82,9 @@ export async function cmdClassify(
     affiliateLinks: r.content?.affiliateLinks ?? [],
     adNetworks: r.content?.adNetworks ?? [],
     cluster: getCluster(r.domain, config.fleet.clusters),
-    ...(aliasOf.has(r.domain) ? { aliasOf: aliasOf.get(r.domain) } : {}),
+    ...(aliasOf.has(r.domain) ? { aliasOf: aliasOf.get(r.domain)!.to } : {}),
+    ...(aliasOf.get(r.domain)?.via ? { aliasVia: aliasOf.get(r.domain)!.via } : {}),
+    ...(zeroWarning(r) ? { warning: zeroWarning(r) } : {}),
     // Without clusters no row is judged: say so, or `-j` reads as "checked, no violation".
     ...(clustersConfigured ? {} : { violationCheckRun: false }),
   }));
@@ -92,7 +104,7 @@ export async function cmdClassify(
 
   if (format === 'json') {
     console.log(JSON.stringify(output, null, 2));
-    if (violationDomains.length > 0) process.exit(2);
+    if (violationDomains.length > 0) await exitAfterFlush(2);
     return;
   }
 
@@ -121,13 +133,15 @@ export async function cmdClassify(
     const sameSiteAs = aliasOf.get(r.domain);
     if (sameSiteAs !== undefined && !violation) {
       // One site, one verdict. A violation is never folded.
-      console.log(`  ${r.domain.padEnd(30)} ${c('dim', `→ ${sameSiteAs} (same site)`)}`);
+      console.log(`  ${r.domain.padEnd(30)} ${c('dim', `→ ${sameSiteAs.to} (${aliasLabel(sameSiteAs)})`)}`);
       continue;
     }
     if (violation) violations++;
 
     const prefix = violation ? c('red', 'VIOLATION ') : '  ';
     console.log(`${prefix}${r.domain.padEnd(30)} ${label} (${scoreStr}) ${clusterStr}`);
+    const warning = zeroWarning(r);
+    if (warning) console.log(`    ${c('yellow', `⚠ ${warning}`)}`);
 
     // Show signals: all (top 5) for adult/violations; the top 3 for CLEAN too,
     // so a reader can see *what* scored without re-running `scan`.
@@ -157,7 +171,7 @@ export async function cmdClassify(
   const verdictLine = classifyVerdictLine(violations, clustersConfigured);
   if (violations > 0) {
     console.log(c('red', verdictLine));
-    process.exit(2);
+    await exitAfterFlush(2);
   } else {
     console.log(c(clustersConfigured ? 'green' : 'yellow', verdictLine));
   }

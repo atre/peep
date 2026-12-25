@@ -1,5 +1,7 @@
-import type { ScanResult, Finding, HttpHop } from './types.js';
-import { emailAuthChecks, isExplicitHttpTarget, hasNoRegistrableDomain, classifyCheckFailure, isRootAudit } from './utils.js';
+import type { ScanResult, Finding, HttpHop, SecurityHeader } from './types.js';
+import { emailAuthChecks, isExplicitHttpTarget, hasNoRegistrableDomain, classifyCheckFailure, isRootAudit, isAdultCluster, isErrorStatus, describeHttpStatus } from './utils.js';
+import { noindexSource } from './indexability.js';
+import { headerDriftLines } from './header-drift.js';
 
 function slug(name: string): string {
   return name
@@ -22,11 +24,20 @@ function severityFor(rating: string): 'crit' | 'warn' | null {
  *  hardening headers). Names as emitted by scanSeo. */
 const SEO_MISSING_IS_WARN = new Set(['robots.txt', 'Sitemap']);
 
+/** SEO checks that judge a file of the site, not a page: one finding per site, never one per route. */
+const SITE_LEVEL_SEO = new Set(['robots.txt', 'Sitemap']);
+
 /** SEO finding severity (site-level and per-page `@<route>` alike): severityFor,
  *  except a `missing` robots.txt / Sitemap is warn. */
 function seoSeverityFor(name: string, rating: string): 'crit' | 'warn' | null {
   if (rating === 'missing' && SEO_MISSING_IS_WARN.has(name)) return 'warn';
   return severityFor(rating);
+}
+
+/** The info row of an HSTS header that arrived over plain http (src/scanners/security.ts): browsers
+ *  ignore it, it scores 0, and every verdict reads it as a missing header. */
+export function isIgnoredHsts(h: Pick<SecurityHeader, 'name' | 'rating' | 'info'>): boolean {
+  return h.name === 'Strict-Transport-Security' && h.rating === 'good' && h.info === true;
 }
 
 /** Scan target to print in `peep scan …` hints: keeps an explicit http:// scheme. */
@@ -92,7 +103,64 @@ export function hstsHopNote(result: Pick<ScanResult, 'domain' | 'http'>): string
 export function gateFailureKey(failure: string): { route: string | null; name: string } {
   if (failure.startsWith('robots.txt blocks ')) return { route: null, name: 'robots.txt blocks crawlers' };
   if (failure.startsWith('security.txt invalid')) return { route: null, name: 'security.txt invalid' };
+  let m = /^Route (\S+) is not indexable — (?:blocked by )?(robots\.txt|canonical) /.exec(failure);
+  if (m) return { route: m[1], name: `Not indexable (${m[2]})` };
+  m = /^(?:Route (\S+) i|I)ndexability not evaluated — /.exec(failure);
+  if (m) return { route: m[1] ?? null, name: 'Indexability not evaluated' };
+  if (failure.startsWith('Canonicals name different hosts')) return { route: null, name: 'Canonicals name different hosts' };
+  // The base of a partial score stands between the route and the threshold.
+  m = /^SEO score \d+\/100 on (\S+) over \d+ of \d+ checks /.exec(failure);
+  if (m) return { route: m[1], name: 'SEO score below --min-seo' };
   return classifyCheckFailure(failure);
+}
+
+/** Id tail of the three facts the text report prints loudest, by the gate failure (`gateFailureKey`) that says the same. */
+const LOUD_FACTS: Record<string, string> = {
+  'Site unreachable (HTTP error)': 'scan:http-status',
+  'Site NOINDEX': 'seo:noindex',
+  'Adult content on clean cluster': 'content:adult',
+};
+
+/** The root answers an error status, is noindex, or carries adult content. The last two are
+ *  read from the page, so a login page in its place says nothing. */
+function loudFacts(result: ScanResult): Finding[] {
+  const target = hintTarget(result);
+  const out: Finding[] = [];
+  const add = (prefix: string, name: string, severity: 'crit' | 'warn', title: string, only: string): void => {
+    out.push({ id: `${prefix}:${result.domain}/${name}`, scope: 'site', severity, title, hint: `peep scan ${target} --only ${only}` });
+  };
+  const status = result.http?.statusCode;
+  if (status !== undefined && isErrorStatus(status)) add('scan', 'http-status', 'crit', `HTTP ${status} — ${describeHttpStatus(status)}`, 'http');
+  if (result.http?.authGate) return out;
+  if (result.isNoindex) {
+    const source = noindexSource(result.html?.metaRobots, result.http?.xRobotsTag);
+    add('seo', 'noindex', 'warn', `NOINDEX${source ? `: ${source}` : ''} — the root page is kept out of search`, 'http,html');
+  }
+  if (result.content?.isAdult) add('content', 'adult', 'warn', `Adult content: the page is rated ADULT (score: ${result.content.adultScore})`, 'content');
+  return out;
+}
+
+/** What the run knows about a site and the scan does not. */
+export interface FindingContext {
+  /** The site's cluster: `--cluster`, else the config. */
+  cluster: string | null;
+  /** The noindex of the root is declared (`--expect noindex` and its synonyms, `--expect-noindex "/"`). */
+  noindexExpected?: boolean;
+}
+
+/** A declared fact is information, and information is not a finding (`severityFor`): the noindex of a
+ *  declared pre-launch site and the adult content of an `adult*` cluster site leave the list. */
+export function withoutDeclared(result: Pick<ScanResult, 'domain' | 'findings'>, ctx: FindingContext): Finding[] {
+  return (result.findings ?? []).filter((f) =>
+    !(ctx.noindexExpected && f.id === `seo:${result.domain}/noindex`)
+    && !(isAdultCluster(ctx.cluster) && f.id === `content:${result.domain}/adult`));
+}
+
+/** A site's findings after the deploy gates: declared facts left out, gate failures added, and one
+ *  entry per fact — where a failure says what a loud fact says, the `check:` entry stays. */
+export function withCheckFindings(result: Pick<ScanResult, 'domain' | 'url' | 'findings'>, failures: string[], ctx: FindingContext, gateFlags = ''): Finding[] {
+  const said = new Set(failures.map((f) => LOUD_FACTS[gateFailureKey(f).name]).filter(Boolean).map((k) => k.replace(':', `:${result.domain}/`)));
+  return [...withoutDeclared(result, ctx).filter((f) => !said.has(f.id)), ...checkFindings(result, failures, gateFlags)];
 }
 
 /**
@@ -132,7 +200,7 @@ export function checkFindings(result: Pick<ScanResult, 'domain' | 'url' | 'findi
 /**
  * Convert a scan's non-good checks into pulse-shaped findings — additive to
  * the existing JSON, no existing key changes. Covers security headers, SEO
- * checks, and SPF/DMARC/DKIM; informational/exploratory signals (exposed
+ * checks, SPF/DMARC/DKIM and the three loud facts (`loudFacts`); informational/exploratory signals (exposed
  * identifiers, analytics vendors) are deliberately not findings — they have
  * no pass/fail rating to convert.
  */
@@ -155,6 +223,8 @@ export function toFindings(result: ScanResult): Finding[] {
       hint: `peep scan ${target} --only ${e.scanner}`,
     });
   }
+
+  findings.push(...loudFacts(result));
 
   // An auth-gated target (e.g. whole host behind Cloudflare Access) means the
   // fetched document is the IdP's login page — its security/SEO checks would
@@ -179,15 +249,16 @@ export function toFindings(result: ScanResult): Finding[] {
     // domains is not ten crits; `bad` (an actively wrong value, e.g.
     // Referrer-Policy: unsafe-url) stays crit. Exception: HSTS missing on a
     // host that answers plain HTTP is exploitable (no upgrade path), so it's
-    // crit too.
+    // crit too. HSTS sent over plain HTTP protects no more than none: same finding.
     let severity: 'crit' | 'warn' | null = null;
+    const missing = h.rating === 'missing' || isIgnoredHsts(h);
     if (h.rating === 'bad') severity = 'crit';
-    else if (h.rating === 'missing') severity = 'warn';
+    else if (missing) severity = 'warn';
     else if (h.rating === 'warning') severity = 'warn';
     if (!severity) continue;
     const hstsPlainHttp =
       h.name === 'Strict-Transport-Security' &&
-      h.rating === 'missing' &&
+      missing &&
       result.http?.finalUrl?.startsWith('http://');
     if (hstsPlainHttp) severity = 'crit';
     const detail = hstsPlainHttp ? `${h.detail} — host answers plain HTTP` : h.detail;
@@ -213,6 +284,19 @@ export function toFindings(result: ScanResult): Finding[] {
       title: `HSTS: ${hopNote}`,
       detail: hopNote,
       hint: `peep scan ${target} --only http`,
+    });
+  }
+
+  // Same-origin assets whose security headers disagree with the page's: one finding for the site.
+  const drift = gate ? [] : headerDriftLines(result.assets?.headerDrift);
+  if (drift.length > 0) {
+    findings.push({
+      id: `sec:${domain}/header-drift`,
+      scope: 'site',
+      severity: 'warn',
+      title: drift.length === 1 ? drift[0]! : `${drift[0]!} (+${drift.length - 1} more header(s))`,
+      detail: drift.join('; '),
+      hint: `peep scan ${target} --only assets,security`,
     });
   }
 
@@ -245,6 +329,9 @@ export function toFindings(result: ScanResult): Finding[] {
     });
   }
 
+  // Site-level checks already reported: by the root above, or by the first route that shows them.
+  const siteLevelSeen = new Set((gate ? [] : (result.seo?.checks ?? []))
+    .filter((ch) => SITE_LEVEL_SEO.has(ch.name) && seoSeverityFor(ch.name, ch.rating)).map((ch) => ch.name));
   for (const p of gate ? [] : (result.pageAudits ?? [])) {
     if (!p.ok) continue;
     // The root in --pages ("/" or its full URL) repeats the root: its checks are listed above without the @route suffix.
@@ -252,11 +339,16 @@ export function toFindings(result: ScanResult): Finding[] {
     for (const ch of p.seoIssues ?? []) {
       const severity = seoSeverityFor(ch.name, ch.rating);
       if (!severity) continue;
+      const siteLevel = SITE_LEVEL_SEO.has(ch.name);
+      if (siteLevel) {
+        if (siteLevelSeen.has(ch.name)) continue;
+        siteLevelSeen.add(ch.name);
+      }
       findings.push({
-        id: `seo:${domain}/${slug(ch.name)}@${p.route}`,
+        id: `seo:${domain}/${slug(ch.name)}${siteLevel ? '' : `@${p.route}`}`,
         scope: 'site',
         severity,
-        title: `${p.route} ${ch.name}: ${ch.detail}`,
+        title: `${siteLevel ? '' : `${p.route} `}${ch.name}: ${ch.detail}`,
         detail: ch.detail,
         hint: `peep scan ${target} --pages ${p.route} --only seo`,
       });

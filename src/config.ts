@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import type { PeepConfig } from './types.js';
 import { normalizeDomain, allExplicitHttp } from './utils.js';
 import type { FleetFile } from './fleet-config.js';
-import { UsageError } from './cli.js';
+import { UsageError, isDnsServer } from './cli.js';
 
 const DEFAULTS: PeepConfig = {
   fleet: {
@@ -72,7 +72,7 @@ const CONFIG_RULES: Record<string, Record<string, ConfigRule>> = {
     hashContent: [isBool, 'must be true or false'],
     only: [isStrList, 'must be a list of strings'],
     scheme: [(v) => v === 'https' || v === 'http', 'must be "https" or "http"'],
-    dnsServer: [isStr, 'must be a string'],
+    dnsServer: [(v) => typeof v === 'string' && isDnsServer(v), 'must be an IP address, with an optional port, e.g. "1.1.1.1" or "1.1.1.1:5353"'],
     acceptLanguage: [isStr, 'must be a string'],
     hostOverride: [isStr, 'must be a string'],
   },

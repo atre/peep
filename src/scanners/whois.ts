@@ -40,18 +40,59 @@ export function extractReferServer(raw: string): string | null {
   return /^refer:[ \t]*(\S+)[ \t]*$/im.exec(raw)?.[1] ?? null;
 }
 
-export async function scanWhois(domain: string): Promise<WhoisResult> {
-  const target = whoisTarget(domain);
+/** Ceiling of one whois query: `scanning.timeout` is meant for a slow web
+ *  origin, and a dead registry server must not hold a fleet scan that long. */
+const WHOIS_TIMEOUT_CAP_MS = 30_000;
+const RDAP_TIMEOUT_CAP_MS = 10_000;
+
+/** I/O seams, so the suite needs neither the whois binary nor the network. */
+export interface WhoisDeps {
+  execWhois: (args: string[], timeoutMs: number) => Promise<string>;
+  fetchImpl: typeof fetch;
+}
+
+const REAL_DEPS: WhoisDeps = {
+  execWhois: async (args, timeoutMs) =>
+    (await execFileAsync('whois', args, { encoding: 'utf-8', timeout: timeoutMs, maxBuffer: 1024 * 1024 })).stdout,
+  fetchImpl: (input, init) => fetch(input, init),
+};
+
+/** One lookup per registrable domain per process: `www.example.com` and
+ *  `example.com` share it. Holds the promise, so parallel scans share a lookup
+ *  that is still running, and a failure is not retried for every host. */
+const lookups = new Map<string, Promise<WhoisResult>>();
+
+/** Test-only: a CLI process never needs to forget a lookup. */
+export function resetWhoisCacheForTests(): void {
+  lookups.clear();
+}
+
+/** @param timeoutMs `scanning.timeout`; capped per query. */
+export async function scanWhois(domain: string, timeoutMs = WHOIS_TIMEOUT_CAP_MS, deps: WhoisDeps = REAL_DEPS): Promise<WhoisResult> {
+  const target = whoisTarget(domain).trim().toLowerCase().replace(/\.$/, '');
+  let lookup = lookups.get(target);
+  if (!lookup) {
+    lookup = lookupWhois(target, timeoutMs, deps);
+    lookups.set(target, lookup);
+  }
+  const shared = await lookup;
+  return { ...shared, nameservers: [...shared.nameservers] };
+}
+
+async function lookupWhois(target: string, timeoutMs: number, deps: WhoisDeps): Promise<WhoisResult> {
+  // execFile takes whole milliseconds, and reads 0 as "no timeout".
+  const whoisTimeout = Math.max(1, Math.round(Math.min(timeoutMs, WHOIS_TIMEOUT_CAP_MS)));
+  const rdapTimeout = Math.min(whoisTimeout, RDAP_TIMEOUT_CAP_MS);
   const tld = target.split('.').pop()?.toLowerCase() ?? '';
   const reasons: string[] = [];
 
   // Try traditional WHOIS first
   let raw: string;
   try {
-    raw = await queryWhois(target);
+    raw = await queryWhois(target, whoisTimeout, deps);
   } catch (e) {
     raw = '';
-    reasons.push(whoisFailureReason(e));
+    reasons.push(whoisFailureReason(e, whoisTimeout));
   }
 
   let parsed = parseWhois(raw);
@@ -64,7 +105,7 @@ export async function scanWhois(domain: string): Promise<WhoisResult> {
 
     if (server) {
       try {
-        const followUp = await queryWhois(target, server);
+        const followUp = await queryWhois(target, whoisTimeout, deps, server);
         const followParsed = parseWhois(followUp);
         if (followParsed.registrar || followParsed.createdDate) {
           raw = followUp;
@@ -72,14 +113,14 @@ export async function scanWhois(domain: string): Promise<WhoisResult> {
         }
         reasons.push(`refer follow-up to ${server} returned no registrar/created date`);
       } catch (e) {
-        reasons.push(`refer follow-up to ${server} failed: ${(e as Error).message}`);
+        reasons.push(`refer follow-up to ${server} failed: ${whoisFailureReason(e, whoisTimeout)}`);
       }
     }
 
     // Try RDAP for TLDs that don't have WHOIS (e.g. .dev, .app)
     if (RDAP_ONLY_TLDS.has(tld) || !parsed.registrar) {
       try {
-        const rdapResult = await queryRdap(RDAP_BOOTSTRAP, target);
+        const rdapResult = await queryRdap(RDAP_BOOTSTRAP, target, deps.fetchImpl, sleepMs, rdapTimeout);
         if (rdapResult.registrar || rdapResult.createdDate) {
           return withExpiresIn({ ...rdapResult, raw: rdapResult.raw || raw });
         }
@@ -106,8 +147,10 @@ export function withExpiresIn(result: WhoisResult): WhoisResult {
   return { ...result, expiresIn: Number.isNaN(t) ? null : Math.floor((t - Date.now()) / 86_400_000) };
 }
 
-function whoisFailureReason(e: unknown): string {
-  const err = e as NodeJS.ErrnoException;
+function whoisFailureReason(e: unknown, timeoutMs: number): string {
+  // execFile reports its own timeout as `killed`, with "Command failed" as the message.
+  const err = e as NodeJS.ErrnoException & { killed?: boolean };
+  if (err?.killed) return `whois query timed out after ${timeoutMs / 1000}s`;
   if (err?.code === 'ENOENT') return 'whois binary not found';
   if (err?.name === 'AbortError' || /timed?\s*out/i.test(err?.message ?? '')) return 'whois query timed out';
   return `whois query failed: ${err?.message ?? 'unknown error'}`;
@@ -117,16 +160,11 @@ function whoisFailureReason(e: unknown): string {
 const VALID_DOMAIN_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$/i;
 const VALID_HOSTNAME_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i;
 
-async function queryWhois(domain: string, server?: string): Promise<string> {
+async function queryWhois(domain: string, timeoutMs: number, deps: WhoisDeps, server?: string): Promise<string> {
   if (!VALID_DOMAIN_RE.test(domain)) throw new Error(`Invalid domain for WHOIS: ${domain}`);
   if (server && !VALID_HOSTNAME_RE.test(server)) throw new Error(`Invalid WHOIS server: ${server}`);
   const args = server ? ['-h', server, domain] : [domain];
-  const { stdout } = await execFileAsync('whois', args, {
-    encoding: 'utf-8',
-    timeout: 15000,
-    maxBuffer: 1024 * 1024,
-  });
-  return stdout;
+  return deps.execWhois(args, timeoutMs);
 }
 
 const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -140,13 +178,13 @@ export function rdapRetryDelayMs(retryAfter: string | null): number {
 }
 
 /** Exported for tests (`fetchImpl` and `sleepImpl` are the seams — no network and no waiting in the suite). */
-export async function queryRdap(baseUrl: string, domain: string, fetchImpl: typeof fetch = fetch, sleepImpl: (ms: number) => Promise<void> = sleepMs): Promise<WhoisResult> {
+export async function queryRdap(baseUrl: string, domain: string, fetchImpl: typeof fetch = fetch, sleepImpl: (ms: number) => Promise<void> = sleepMs, timeoutMs = RDAP_TIMEOUT_CAP_MS): Promise<WhoisResult> {
   if (!VALID_DOMAIN_RE.test(domain)) throw new Error(`Invalid domain for RDAP: ${domain}`);
   const url = `${baseUrl}${encodeURIComponent(domain)}`;
   const request = (): Promise<Response> => fetchImpl(url, {
     headers: { Accept: 'application/rdap+json', 'User-Agent': RDAP_USER_AGENT },
     redirect: 'follow',
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   let resp = await request();
   // Rate-limited: one retry after the server's Retry-After (capped), never a loop.
@@ -209,6 +247,7 @@ export async function queryRdap(baseUrl: string, domain: string, fetchImpl: type
 
   // Extract registrant from entities
   let registrantOrg: string | null = null;
+  let registrantState: string | null = null;
   let registrantCountry: string | null = null;
   if (data.entities) {
     const registrantEntity = data.entities.find((e) =>
@@ -224,6 +263,7 @@ export async function queryRdap(baseUrl: string, domain: string, fetchImpl: type
         if (adr) {
           const adrValue = adr[3];
           if (Array.isArray(adrValue) && adrValue.length >= 7) {
+            registrantState = (adrValue[4] as string) || null;
             registrantCountry = (adrValue[6] as string) || null;
           }
         }
@@ -238,6 +278,7 @@ export async function queryRdap(baseUrl: string, domain: string, fetchImpl: type
     expiryDate,
     nameservers,
     registrantOrg,
+    registrantState,
     registrantCountry,
     dnssec,
     raw,
@@ -276,9 +317,30 @@ export function parseWhois(raw: string): Omit<WhoisResult, 'raw'> {
     // of the same response — dedupe so downstream output doesn't show doubles.
     nameservers: [...new Set(extractAll(raw, /Name Server:[ \t]*(\S[^\r\n]*)/gi).map((s) => s.trim().toLowerCase()))],
     registrantOrg: extract(raw, /Registrant Organization:[ \t]*(\S[^\r\n]*)/i),
+    registrantState: extract(raw, /Registrant State\/Province:[ \t]*(\S[^\r\n]*)/i),
     registrantCountry: extract(raw, /Registrant Country:[ \t]*(\S[^\r\n]*)/i),
     dnssec: extract(raw, /DNSSEC:[ \t]*(\S[^\r\n]*)/i),
   };
+}
+
+/** The WHOIS block's `Expires` line: the date with the days left, `warn` from 30
+ *  days, `bad` from 14 days and once expired. */
+export function whoisExpiryLine(expiryDate: string, expiresIn: number | null | undefined): { text: string; level: 'ok' | 'warn' | 'bad' } {
+  if (expiresIn == null) return { text: `Expires: ${expiryDate}`, level: 'ok' };
+  const n = Math.abs(expiresIn);
+  const days = `${n} day${n === 1 ? '' : 's'}`;
+  return {
+    text: `Expires: ${expiryDate} (${expiresIn < 0 ? `expired ${days} ago` : days})`,
+    level: expiresIn <= 14 ? 'bad' : expiresIn <= 30 ? 'warn' : 'ok',
+  };
+}
+
+/** `Country: DE · State/Province: Berlin`, either part alone, or null. */
+export function whoisRegionLine(whois: Pick<WhoisResult, 'registrantCountry' | 'registrantState'>): string | null {
+  const parts: string[] = [];
+  if (whois.registrantCountry) parts.push(`Country: ${whois.registrantCountry}`);
+  if (whois.registrantState) parts.push(`State/Province: ${whois.registrantState}`);
+  return parts.length ? parts.join(' · ') : null;
 }
 
 function extract(text: string, pattern: RegExp): string | null {

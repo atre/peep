@@ -58,10 +58,11 @@ test('noindex with expectNoindex → converts to a note, never a failure', () =>
   assert.deepEqual(r.notes, ['noindex (declared pre-launch)']);
 });
 
-test('expectNoindex on a site that is NOT noindex → no-op, no phantom note', () => {
-  const r = evaluateCheck('example.com', scan({ isNoindex: false }), {}, opts({ expectNoindex: true }));
+test('expectNoindex on a site that is NOT noindex → still a pass, with a note that the declaration does not hold', () => {
+  const read = { http: { statusCode: 200 }, robots: { robotsTxt: null } } as unknown as Partial<ScanResult>;
+  const r = evaluateCheck('example.com', scan({ isNoindex: false, ...read }), {}, opts({ expectNoindex: true }));
   assert.deepEqual(r.failures, []);
-  assert.deepEqual(r.notes, [], 'the escape hatch must not fabricate a note when there is nothing to excuse');
+  assert.deepEqual(r.notes, ['--expect noindex, but example.com is indexable (no noindex in the header or a robots meta)']);
 });
 
 test('expectNoindex does not mask unrelated failures (e.g. low security score)', () => {
@@ -189,7 +190,7 @@ test('--min-seo applies to root and every route, naming the failing checks', () 
     seo: { score: 60, checks: [ogBad], evaluated: 1, total: 12 },
     pageAudits: [page('/de', { seoScore: 90 })],
   }), {}, opts({ minSeoScore: 80 }));
-  assert.deepEqual(r.failures, ['SEO score 60/100 on / is below --min-seo 80 — failing: Open Graph']);
+  assert.deepEqual(r.failures, ['SEO score 60/100 on / over 1 of 12 checks (partial) is below --min-seo 80 — failing: Open Graph']);
 });
 
 test('--pages routes must answer and must not be noindex (unless declared pre-launch)', () => {

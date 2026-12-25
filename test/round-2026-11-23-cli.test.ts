@@ -133,14 +133,14 @@ test('spawned: a missing argument exits 64 on every command, with the message it
   }
 });
 
-test('spawned: an unknown --require-seo name exits 64 before any scan; an unreadable diff input stays 1', () => {
+test('spawned: an unknown --require-seo name exits 64 before any scan; so does an unreadable diff input', () => {
   const typo = run(['check', 'a.example', '--require-seo', 'OpenGraph']);
   assert.match(typo.stderr, /Fatal: unknown --require-seo check: OpenGraph/);
   assert.equal(typo.status, 64);
-  // regression guard (passes at HEAD): a file that cannot be read is not a usage error
+  // Exit 1 until 0.9.0; the owner reversed that on 2026-12-25.
   const unreadable = run(['diff', 'missing-a.json', 'missing-b.json']);
-  assert.match(unreadable.stderr, /Failed to read missing-a\.json/);
-  assert.equal(unreadable.status, 1);
+  assert.match(unreadable.stderr, /^Fatal: cannot read missing-a\.json: ENOENT/m);
+  assert.equal(unreadable.status, 64);
 });
 
 // ── (2) an explicit --config that is missing or unparsable is fatal ──
@@ -219,7 +219,7 @@ test('--min-score / --min-seo outside 0–100, non-numeric or bare is a usage er
 test('SCORED_SECURITY_ROWS names exactly the rows scanSecurity scores: the 11 header checks and security.txt', () => {
   assert.ok(Array.isArray(SCORED_SECURITY_ROWS), 'SCORED_SECURITY_ROWS must be exported from src/scanners/security.ts');
   assert.equal(SCORED_SECURITY_ROWS!.length, 12);
-  const rows = securityMod.scanSecurity({ 'access-control-allow-origin': '*' }, { hasSecurityTxt: false, commentCount: 2 }).headers;
+  const rows = securityMod.scanSecurity({ 'access-control-allow-origin': '*' }, { hasSecurityTxt: false, comments: ['hero section', 'footer section'] }).headers;
   assert.deepEqual(
     rows.filter((r) => !SCORED_SECURITY_ROWS!.includes(r.name)).map((r) => r.name),
     ['Access-Control-Allow-Origin', 'HTML comments'],
@@ -256,7 +256,7 @@ test('commandHelp filters the FLAGS block per command', () => {
   const expectations: Record<string, { includes: string[]; excludes: string[] }> = {
     diff: { includes: ['--format', '--json'], excludes: ['--cluster', '--min-seo', '--pages', '--only', '--config', '--skip-whois', '--out', '--fleet', '-v'] },
     check: { includes: ['--format', '--config', '--only', '--pages', '--pages-limit', '-v', '--brief', '--cluster', '--min-score', '--require-security-txt', '--require-email-auth', '--min-seo', '--require-seo', '--expect-hreflang', '--expect-noindex', '--expect', '--stage', '--dns', '--fleet'], excludes: ['--out', '--skip-assets', '--hash-content', '--skip-content-hash', '-q'] },
-    report: { includes: ['--out', '--config', '--only', '--skip-whois', '--skip-assets', '--pages', '--fleet'], excludes: ['--format', '--json', '--cluster', '--min-score', '--require-seo', '-q', '--brief', '--hash-content'] },
+    report: { includes: ['--out', '--config', '--only', '--skip-whois', '--skip-assets', '--hash-content', '--skip-content-hash', '--pages', '--fleet'], excludes: ['--format', '--json', '--cluster', '--min-score', '--require-seo', '-q', '--brief'] },
     classify: { includes: ['--format', '--json', '--out', '--config', '--fleet'], excludes: ['--pages', '--only', '--cluster', '--min-seo', '--skip-assets', '-v'] },
     scan: { includes: ['--format', '--out', '--only', '--skip-whois', '--skip-assets', '--hash-content', '--skip-content-hash', '--pages', '-q', '--brief', '--host', '--lang'], excludes: ['--cluster', '--min-score', '--min-seo', '--require-seo', '--expect', '--stage', '-v'] },
     fleet: { includes: ['--format', '--only', '--pages', '-v', '-q', '--brief', '--cluster', '--min-score', '--require-email-auth', '--expect-noindex'], excludes: ['--out'] },

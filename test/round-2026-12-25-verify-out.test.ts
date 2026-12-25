@@ -112,7 +112,7 @@ test('classify -j with no clusters carries violationCheckRun: false; with cluste
 
 test('jsFilesLine: the assets count stands in for a missing html result; neither means no claim', () => {
   const jsHashes: AssetResult['jsHashes'] = [{ url: '/app.js', hash: 'aaaaaaaaaaaa' }];
-  assert.equal(jsFilesLine({ jsHashes, unnamedScriptCount: 2 }, null), 'JS files: 1 — /app.js; 2 more script(s) without a .js name are not hashed');
+  assert.equal(jsFilesLine({ jsHashes, unnamedScriptCount: 2 }, null), 'JS files: 1 — /app.js; 2 more off-site script(s) without a .js name are not hashed');
   assert.equal(jsFilesLine({ jsHashes, unnamedScriptCount: 0 }, null), 'JS files: 1 — /app.js');
   assert.equal(jsFilesLine({ jsHashes }, null), 'JS files: 1 — /app.js');
 });

@@ -41,7 +41,7 @@ function flagCommands(key: string): readonly string[] | null {
 }
 
 /** `--dns` takes what dns.Resolver.setServers takes: an IP, `ip:port` or `[ipv6]:port`. */
-function isDnsServer(value: string): boolean {
+export function isDnsServer(value: string): boolean {
   if (isIP(value) !== 0) return true;
   const m = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(value) ?? /^([^:]+):(\d{1,5})$/.exec(value);
   if (m === null || isIP(m[1]) === 0) return false;
@@ -178,6 +178,9 @@ const BOOLEAN_FLAGS = new Set([
   'skip-content-hash',
   'require-security-txt',
   'require-email-auth',
+  'require-indexable',
+  'gate',
+  'fail-on-regression',
   'prelaunch',
   'allow-noindex',
   'verbose',
@@ -193,7 +196,7 @@ const BOOLEAN_SHORT = new Set(['j', 'q', 'v', 'h']);
 /** Long flags that take a value: the next token is the value, whatever it looks like (an empty string, a negative number, a command name). */
 const VALUE_FLAGS = new Set([
   'format', 'out', 'config', 'only', 'pages', 'pages-limit', 'cluster', 'min-score', 'min-seo', 'require-seo',
-  'expect-hreflang', 'expect-noindex', 'expect', 'stage', 'dns', 'lang', 'host', 'fleet',
+  'expect-hreflang', 'expect-noindex', 'expect', 'stage', 'dns', 'lang', 'host', 'fleet', 'pair', 'headers-file',
 ]);
 
 /** Parsed flag keys whose FLAG_COMMANDS row is not `--<key>`. */
@@ -304,7 +307,9 @@ const FLAGS_HELP = `FLAGS
   --pages <n|routes>     Number: fetch top N sitemap pages (merges form endpoints).
                           Routes: comma-separated paths (e.g. /de,/fr) get a per-page
                           SEO/hreflang audit — use for i18n routes a homepage scan misses.
-                          On check: each route must answer 2xx and not be noindex.
+                          On check: each route must answer 2xx and not be noindex;
+                          a number is a usage error there (use routes or all).
+                          fleet does not gate-audit the pages a number crawls.
   --pages all             Every HTML page the sitemap lists (index followed one level),
                           audited like explicit routes; capped at 100.
   --pages-limit <n>       Raise the --pages all cap (default 100).
@@ -315,20 +320,47 @@ const FLAGS_HELP = `FLAGS
   -v                     Verbose: check — one line per security check below good
                           (what costs the score); fleet — full per-domain gate
                           failures below the rollup; correlate/report — hash
-                          values in correlation findings
+                          values in correlation findings, and the signals that
+                          raise a pair's similarity without a finding
   -q                     Quiet output (suppress per-domain lines, show summary only)
   --brief                Red-only output for gate/hook use: at most 10 lines
                           per domain — missing/bad checks, HTTP errors,
                           NOINDEX, scan errors. No good/warning lines.
-                          Implies -q. Works on scan/check/fleet.
+                          Implies -q. Works on scan/check/fleet. check also
+                          notes each gate you typed that was not evaluated.
   --cluster <name>       Cluster context for check/fleet gate: a name starting
-                          with clean or adult, or a cluster of the config
+                          with clean or adult, or a cluster of the config.
+                          With clusters configured, a site in none is
+                          judged as clean
   --min-score <n>        Minimum security score for check/fleet gate (default: 50)
-  --require-security-txt Fail check/fleet gate if security.txt is absent
+  --require-security-txt Fail check/fleet gate if security.txt is absent or not
+                          valid (no Contact, or Expires missing or past)
   --require-email-auth   check/fleet: fail unless SPF (-all/~all) and DMARC
                          (p=quarantine|reject) are published — spoofable domain
+  --require-indexable    check/fleet: fail unless the root page and every --pages
+                          route can be indexed — no robots.txt Disallow for
+                          the route, no noindex in a robots/googlebot meta or
+                          X-Robots-Tag, no canonical to another host
+  --gate                 fleet: exit 1 when a deploy gate or a scanner fails on
+                          any domain; the reason is on stderr
+                          (default: fleet exits 0 and only reports the rollup)
+  --pair <a=b>           diff: compare domain a of the first file with domain b
+                          of the second (preview vs production). Repeatable as
+                          a comma-separated list: a=b,c=d
+  --fail-on-regression   diff: exit 1 when the comparison reports a regression,
+                          or when nothing could be compared; sections that
+                          were not compared are named on stderr
+                          (default: diff exits 0 and only reports). A check the
+                          older file did not evaluate is printed, not counted
+  --headers-file <path>  Overlay response headers from a Cloudflare Pages /
+                          Netlify _headers file onto what the server sent, per
+                          route — grade a local preview with the headers the
+                          host will add. The scan says which headers came from
+                          the file. A path that is missing or holds no header
+                          rule is a usage error; netlify.toml is not read.
   --min-seo <n>          check/fleet: fail if the SEO score of the root page or
-                          any --pages route is below n
+                          any --pages route is below n; a partial score
+                          names how many checks it covers
   --require-seo <checks> check/fleet: comma-separated SEO check names that must
                           pass on the root page and every --pages route, e.g.
                           "Open Graph,Canonical URL" — blocks a deploy where a
@@ -338,13 +370,14 @@ const FLAGS_HELP = `FLAGS
                           * = prefix match) are expected to have no hreflang
                           (deliberately untranslated) and are exempted from
                           --require-seo Hreflang / --min-seo on that check
-  --expect-noindex <g>   check/fleet: comma-separated route globs (trailing * = prefix) that are noindex by design, e.g. "/404*,/drafts/*" — a NOINDEX on those routes is a note, not a failure
+  --expect-noindex <g>   check/fleet: comma-separated route globs (trailing * = prefix) that are noindex by design, e.g. "/404*,/drafts/*" — a NOINDEX on those routes is a note, not a failure. "/" names the root. The routes are exempt from --require-indexable too
   --expect <state>       check/fleet: --expect noindex (aliases: --prelaunch,
                           --allow-noindex, --stage pre-launch)
                           converts a noindex failure into a PASS annotated
                           "noindex (declared pre-launch)" — for a site that's
                           public for a payment-provider review but
-                          deliberately kept noindex until go-live. Must be
+                          deliberately kept noindex until go-live. On a site
+                          that is indexable it passes with a note. Must be
                           passed explicitly every time — never a .peeprc
                           default — so it can't mask a forgotten noindex
                           after launch. Only "noindex" is accepted — anything
@@ -407,8 +440,8 @@ export const FLAG_COMMANDS: Record<string, readonly string[]> = {
   '--only': PAGES_FLAG_COMMANDS,
   '--skip-whois': ['scan', 'fleet', 'correlate', 'report', 'check'],
   '--skip-assets': ['scan', 'fleet', 'correlate', 'report'],
-  '--hash-content': ['scan', 'fleet', 'correlate'],
-  '--skip-content-hash': ['scan', 'fleet', 'correlate'],
+  '--hash-content': ['scan', 'fleet', 'correlate', 'report'],
+  '--skip-content-hash': ['scan', 'fleet', 'correlate', 'report'],
   '--pages': PAGES_FLAG_COMMANDS,
   '--pages-limit': PAGES_FLAG_COMMANDS,
   '-v': ['check', 'fleet', 'correlate', 'report'],
@@ -418,6 +451,11 @@ export const FLAG_COMMANDS: Record<string, readonly string[]> = {
   '--min-score': GATE_COMMANDS,
   '--require-security-txt': GATE_COMMANDS,
   '--require-email-auth': GATE_COMMANDS,
+  '--require-indexable': GATE_COMMANDS,
+  '--gate': ['fleet'],
+  '--pair': ['diff'],
+  '--fail-on-regression': ['diff'],
+  '--headers-file': SCANNING_COMMANDS,
   '--min-seo': GATE_COMMANDS,
   '--require-seo': GATE_COMMANDS,
   '--expect-hreflang': GATE_COMMANDS,
@@ -478,27 +516,31 @@ COMMANDS
   help                    Show this help
 
 SCANNERS
-  dns        A/AAAA/MX/TXT/NS/CNAME records
+  dns        A/AAAA/MX/TXT/NS/CNAME/CAA/HTTPS records, SPF, DMARC, DKIM
+             (key size), MTA-STS, TLS-RPT, BIMI
   http       Status, headers, timing, redirects, cookies
   tls        Certificate issuer, SAN, protocol, cipher, expiry
-  whois      Registrar, registrant, dates (+ RDAP fallback)
+  whois      Registrar, registrant, dates, days to expiry (+ RDAP fallback)
   html       Title, meta/OG/Twitter card tags, JSON-LD/structured data,
              structure hashes, comments, form/booking endpoints
   analytics  GA4, GTM, AdSense, Umami, Clarity, Plausible, Hotjar, etc.
   assets     Favicon hash, CSS/JS hashes, fonts (including CSS @font-face),
-             images (img + SVG + background-image)
+             images (img + SVG + background-image), security headers of
+             same-origin assets that differ from the page's
   robots     robots.txt, ads.txt, security.txt, humans.txt, sitemaps,
              sitemap content hash
   content    Adult keyword scoring, affiliate/ad network detection
   security   Security headers score (HSTS, CSP, X-Frame-Options, etc.),
-             CORS wildcard, HTML comments OPSEC, CSP script allowlist
+             cookie flags, mixed content, CORS wildcard, HTML comments
+             OPSEC, CSP script allowlist and vendor hosts
   tech       Stack detection (Next.js, WordPress, Tailwind, Cloudflare,
              NEL, etc.)
 
 DERIVED SCORES (selectable via --only)
   security   Security-header score (a real scanner; also shown in reports)
-  seo        SEO score derived from html + robots. Selecting --only seo runs
-             those source scanners and the derivation. Under a partial --only,
+  seo        SEO score derived from html + robots, plus one request per
+             og:image. Selecting --only seo runs those source scanners and
+             the derivation. Under a partial --only,
              checks whose source scanner didn't run are reported as
              "not evaluated", never as failing.
 
@@ -506,16 +548,21 @@ ${FLAGS_HELP}
 
 EXIT CODES
   0  All clear
-  1  Warnings — isolation score below correlationWarning threshold, or check failed
-  2  Critical — shared tracking IDs, cross-cluster violations
+  1  Warnings — isolation score below correlationWarning threshold, or check,
+     fleet --gate or diff --fail-on-regression failed
+  2  Critical — shared tracking IDs, cross-cluster violations, a high finding
+     between an adult cluster site and a site outside one (raised to critical)
   64 Usage error — unknown command, unknown flag, a flag the command does not
      read, a flag with no value or an invalid one, unknown check or scanner
-     name, missing argument, --config file missing or unparsable. The command
+     name, missing argument, --config file missing or unparsable,
+     --headers-file missing or without a rule, a diff input that cannot be
+     read or is not JSON, a --pair name that is not in its file. The command
      did not run.
 
-  Only check is a deploy gate. scan and fleet (text or -j) exit 0 even when
-  deploy gates or scanners fail (scan exits 2 only for adult content on a clean
-  cluster) — gate with: peep check <domain>
+  check is the deploy gate for one domain, fleet --gate for the whole fleet.
+  Without --gate, fleet (text or -j) exits 0 even when deploy gates or scanners
+  fail. scan exits 0 when scanners fail (2 only for adult content on a clean
+  cluster). diff exits 0 with changes; 1 comes only from --fail-on-regression.
 
 CONFIG (.peeprc)
   Searched in order: --config path, ./.peeprc, ./.peeprc.json, ~/.peeprc
@@ -570,6 +617,11 @@ EXAMPLES
   peep check example.com --cluster clean --expect noindex   # pre-launch gate
   peep check example.com --cluster clean --prelaunch        # same, shorthand
   peep check example.com --pages /de,/en --require-seo "Open Graph"  # per-route gate
+  peep check example.com --pages all --require-indexable   # go-live gate
+  peep fleet --gate --min-score 70          # exit 1 when any domain fails
+  peep diff preview.json prod.json --pair preview.example.com=example.com
+  peep diff before.json after.json --fail-on-regression
+  peep scan http://localhost:4321 --headers-file dist/_headers  # local preview
   peep scan example.com --dns 1.1.1.1   # bypass a stale OS negative-cache entry
   peep scan https://pr-123.vercel.app --host example.com  # SNI/Host override
 

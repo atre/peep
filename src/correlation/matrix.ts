@@ -1,6 +1,10 @@
-import type { ScanResult, CorrelationFinding, Severity } from '../types.js';
-import { isAdultCluster } from '../utils.js';
+import type { AlsoCounted, ScanResult, CorrelationFinding, Severity } from '../types.js';
+import { isAdultCluster, shortHash } from '../utils.js';
+
+/** The structure hash of a page with no tags to hash (an empty or placeholder page): two such pages share nothing. */
+const EMPTY_STRUCTURE_HASH = shortHash('');
 import { parseCspDirectives } from '../scanners/security.js';
+import { jsonLdShapeKey, securityTxtContacts, securityTxtShape } from './shapes.js';
 
 // WHOIS privacy placeholders — these appear on every privacy-protected domain
 // and must not be treated as a shared registrant signal
@@ -142,25 +146,42 @@ function isComparableHash(e: AssetEntry, domain: string): boolean {
 /** Same-site paths present on both sites whose content is not known to be equal
  *  (different content hash, or not hashed). Equal content is a shared-hash
  *  finding already — one fact, one finding. */
-function sharedAssetPaths(aEntries: AssetEntry[], aDomain: string, bEntries: AssetEntry[], bDomain: string): string[] {
+function sharedAssetPaths(aEntries: AssetEntry[], aDomain: string, bEntries: AssetEntry[], bDomain: string): SharedPath[] {
   const index = (entries: AssetEntry[], domain: string) => {
     const m = new Map<string, AssetEntry>();
     for (const e of entries) {
       const p = sameSiteAssetPath(e.url, domain);
-      if (p && !m.has(p)) m.set(p, e);
+      if (p && !m.has(p) && !isHostInjectedPath(e.url)) m.set(p, e);
     }
     return m;
   };
   const aMap = index(aEntries, aDomain);
   const bMap = index(bEntries, bDomain);
-  const out: string[] = [];
+  const out: SharedPath[] = [];
   for (const [p, ea] of aMap) {
     const eb = bMap.get(p);
     if (!eb) continue;
-    const sameContent = ea.hashOf !== 'url' && eb.hashOf !== 'url' && ea.hash === eb.hash;
-    if (!sameContent) out.push(p);
+    const compared = ea.hashOf !== 'url' && eb.hashOf !== 'url';
+    if (!(compared && ea.hash === eb.hash)) out.push({ path: p, bytes: compared ? `${ea.hash} ≠ ${eb.hash}` : BYTES_NOT_COMPARED });
   }
-  return out.sort();
+  return out.sort((x, y) => (x.path < y.path ? -1 : 1));
+}
+
+/** Paths the hosting platform serves on every site it fronts (Cloudflare challenge / email-decode /
+ *  Rocket Loader scripts, Vercel and Netlify analytics): the same bytes on two sites say "same host",
+ *  which the NS / server-header signals already count — not "same build". */
+const HOST_INJECTED_PATH = /^\/(?:cdn-cgi|_vercel\/(?:insights|speed-insights)|\.netlify)\//i;
+function isHostInjectedPath(url: string): boolean {
+  try { return HOST_INJECTED_PATH.test(new URL(url, 'https://x.invalid').pathname); } catch { return false; }
+}
+
+/** `bytes`: both content hashes, or that there was nothing to compare. */
+type SharedPath = { path: string; bytes: string };
+const BYTES_NOT_COMPARED = 'bytes not compared';
+
+/** The first three paths of a path finding; under `-v` each with its two content hashes. */
+function pathList(paths: SharedPath[], verbose: boolean): string {
+  return paths.slice(0, 3).map((p) => (verbose ? `${p.path} (${p.bytes})` : p.path)).join(', ');
 }
 
 const MIN_PERMISSIONS_DIRECTIVES = 5;
@@ -226,10 +247,11 @@ export function computeCorrelation(
   results: ScanResult[],
   clusters?: Record<string, string[]>,
   options?: CorrelationOptions,
-): { findings: CorrelationFinding[]; matrix: Record<string, Record<string, number>> } {
+): { findings: CorrelationFinding[]; matrix: Record<string, Record<string, number>>; alsoCounted: AlsoCounted[] } {
   const verbose = options?.verbose ?? false;
   const findings: CorrelationFinding[] = [];
   const matrix: Record<string, Record<string, number>> = {};
+  const alsoCounted: AlsoCounted[] = [];
 
   // Initialize matrix
   for (const r of results) {
@@ -275,6 +297,12 @@ export function computeCorrelation(
       const b = results[j];
       const pair = [a.domain, b.domain];
       let similarity = 0;
+      // Every increment without a finding goes through here, so `-v` and JSON can name it.
+      const unlisted: AlsoCounted['signals'] = [];
+      const countOnly = (signal: string, points: number) => {
+        similarity += points;
+        unlisted.push({ signal, points });
+      };
 
       // ── IP address (same IP = obvious link) ──
       if (a.dns?.a?.length && b.dns?.a?.length) {
@@ -299,9 +327,11 @@ export function computeCorrelation(
       if (a.dns?.ns?.length && b.dns?.ns?.length) {
         const sharedNs = a.dns.ns.filter((ns) => b.dns!.ns.includes(ns));
         if (sharedNs.length > 0) {
-          similarity += 2; // Commodity: Cloudflare/Route53 NS shared by millions
-          // Only flag if different clusters
-          if (!sameCluster(a.domain, b.domain)) {
+          // Commodity (+2): Cloudflare/Route53 NS shared by millions. Only flag if different clusters
+          if (sameCluster(a.domain, b.domain)) {
+            countOnly(`nameservers ${sharedNs.join(', ')}`, 2);
+          } else {
+            similarity += 2;
             findings.push(finding('shared-nameservers', 'low', pair,
               `Shared nameservers: ${sharedNs.join(', ')}`,
               `Common with Cloudflare — low signal alone`));
@@ -483,7 +513,7 @@ export function computeCorrelation(
       // ── TLS certificate ──
       if (a.tls && b.tls) {
         if (a.tls.issuer === b.tls.issuer) {
-          similarity += 1; // Very common (Let's Encrypt), negligible signal
+          countOnly(`TLS issuer ${a.tls.issuer || '(empty)'}`, 1); // Very common (Let's Encrypt), negligible signal
         }
         // Check if cert covers both domains (SAN overlap)
         const sharedSan = a.tls.san.filter((s) => b.tls!.san.includes(s));
@@ -498,7 +528,7 @@ export function computeCorrelation(
       // ── WHOIS ──
       if (a.whois && b.whois) {
         if (a.whois.registrar && a.whois.registrar === b.whois.registrar) {
-          similarity += 3;
+          countOnly(`registrar ${a.whois.registrar}`, 3);
         }
         if (a.whois.registrantOrg && a.whois.registrantOrg === b.whois.registrantOrg
           && !isWhoisPrivacyPlaceholder(a.whois.registrantOrg)) {
@@ -524,17 +554,20 @@ export function computeCorrelation(
       // ── HTML structure ──
       if (a.html && b.html) {
         const sameClusterHtml = sameCluster(a.domain, b.domain);
-        if (a.html.headStructureHash === b.html.headStructureHash) {
-          similarity += sameClusterHtml ? 1 : 5; // Template-driven (Astro/Next) — modest signal
+        if (a.html.headStructureHash === b.html.headStructureHash && a.html.headStructureHash !== EMPTY_STRUCTURE_HASH) {
+          // Template-driven (Astro/Next) — modest signal.
           // Same-cluster head structure sharing is expected for template sites — don't emit a finding
-          if (!sameClusterHtml) {
+          if (sameClusterHtml) {
+            countOnly(`<head> structure ${a.html.headStructureHash}`, 1);
+          } else {
+            similarity += 5;
             const hashSuffix = verbose ? ` (hash: ${a.html.headStructureHash})` : '';
             findings.push(finding('shared-head-structure', 'medium', pair,
               `Identical <head> structure${hashSuffix}`,
               `Same tag order in head = same template`));
           }
         }
-        if (a.html.bodyStructureHash === b.html.bodyStructureHash) {
+        if (a.html.bodyStructureHash === b.html.bodyStructureHash && a.html.bodyStructureHash !== EMPTY_STRUCTURE_HASH) {
           similarity += 15;
           const hashSuffix = verbose ? ` (hash: ${a.html.bodyStructureHash})` : '';
           findings.push(finding('shared-body-structure', sameClusterHtml ? 'medium' : 'high', pair,
@@ -609,16 +642,16 @@ export function computeCorrelation(
         if (sharedCssPaths.length > 0) {
           similarity += 2; // Commodity: a path alone is a template hint
           findings.push(finding('shared-css-path', sameClusterAssets ? 'low' : 'medium', pair,
-            `${sharedCssPaths.length} shared first-party CSS path(s): ${sharedCssPaths.slice(0, 3).join(', ')}`,
+            `${sharedCssPaths.length} shared first-party CSS path(s): ${pathList(sharedCssPaths, verbose)}`,
             sameClusterAssets ? `Expected for same-cluster sites` : `Same stylesheet path on both sites, content differs or was not hashed — same template or build layout`));
         }
         // Shared JS content hashes — split first-party vs third-party CDN scripts
         if (a.assets.jsHashes.length && b.assets.jsHashes.length) {
-          const isThirdParty = (url: string) => KNOWN_CDN_PATTERNS.some((p) => p.test(url));
+          const isThirdParty = (url: string) => KNOWN_CDN_PATTERNS.some((p) => p.test(url)) || isHostInjectedPath(url);
           const aFirst = new Set(a.assets.jsHashes.filter((j) => !isThirdParty(j.url) && isComparableHash(j, a.domain)).map((j) => j.hash));
           const bFirst = new Set(b.assets.jsHashes.filter((j) => !isThirdParty(j.url) && isComparableHash(j, b.domain)).map((j) => j.hash));
-          const aThird = new Set(a.assets.jsHashes.filter((j) => isThirdParty(j.url)).map((j) => j.hash));
-          const bThird = new Set(b.assets.jsHashes.filter((j) => isThirdParty(j.url)).map((j) => j.hash));
+          const aThird = new Set(a.assets.jsHashes.filter((j) => isThirdParty(j.url) && isComparableHash(j, a.domain)).map((j) => j.hash));
+          const bThird = new Set(b.assets.jsHashes.filter((j) => isThirdParty(j.url) && isComparableHash(j, b.domain)).map((j) => j.hash));
           const sharedFirst = [...aFirst].filter((h) => bFirst.has(h));
           const sharedThird = [...aThird].filter((h) => bThird.has(h));
           if (sharedFirst.length > 0) {
@@ -640,7 +673,7 @@ export function computeCorrelation(
           if (sharedJsPaths.length > 0) {
             similarity += 3; // Commodity: a path alone is a template hint
             findings.push(finding('shared-js-path', sameClusterAssets ? 'low' : 'medium', pair,
-              `${sharedJsPaths.length} shared first-party JS path(s): ${sharedJsPaths.slice(0, 3).join(', ')}`,
+              `${sharedJsPaths.length} shared first-party JS path(s): ${pathList(sharedJsPaths, verbose)}`,
               sameClusterAssets ? `Expected for same-cluster sites` : `Same script path on both sites, content differs or was not hashed — same template or build layout`));
           }
         }
@@ -746,7 +779,7 @@ export function computeCorrelation(
       // ── HTTP headers ──
       if (a.http && b.http) {
         if (a.http.serverHeader && a.http.serverHeader === b.http.serverHeader) {
-          similarity += 2; // Commodity: "cloudflare"/"Vercel" server header
+          countOnly(`server header ${a.http.serverHeader}`, 2); // Commodity: "cloudflare"/"Vercel" server header
         }
         // Shared set-cookie names
         const aCookies = a.http.setCookies.map((c) => c.split('=')[0]);
@@ -774,6 +807,8 @@ export function computeCorrelation(
             sameClusterHeaders ? `Expected for same-cluster sites` : `Identical hand-set header values on both sites — same header template or deploy config`));
         }
       }
+
+      if (unlisted.length > 0) alsoCounted.push({ domains: pair, signals: unlisted });
 
       // Cap at 100
       matrix[a.domain][b.domain] = Math.min(100, similarity);
@@ -1032,6 +1067,76 @@ export function computeCorrelation(
     }
   }
 
+  // ── Template shapes: security.txt, JSON-LD (after the stronger identity findings they yield to) ──
+  {
+    const secTxt = results.map((r) => securityTxtShape(r.robots?.securityTxt, r.domain));
+    const ldShapes = results.map((r) => new Map((r.html?.jsonLdShapes ?? []).flatMap((s) => {
+      const k = jsonLdShapeKey(s);
+      return k ? [[k.key, k.label] as const] : [];
+    })));
+    const linkedByIdentity = (x: string, y: string) => findings.some((f) =>
+      (f.type === 'shared-profile' || f.type === 'shared-contact-email') && f.domains.includes(x) && f.domains.includes(y));
+    const contacts = results.map((r) => securityTxtContacts(r.robots?.securityTxt));
+    // A finding of this pair that names the contact value itself.
+    const contactNamed = (x: string, y: string, value: string) => findings.some((f) =>
+      ['shared-profile', 'shared-contact-email', 'shared-report-mailbox', 'report-address-on-fleet-domain'].includes(f.type)
+      && f.domains.includes(x) && f.domains.includes(y) && f.detail.toLowerCase().includes(value));
+    const addSimilarity = (x: string, y: string, points: number) => {
+      matrix[x][y] = matrix[y][x] = Math.min(100, matrix[x][y] + points);
+    };
+    for (let i = 0; i < results.length; i++) {
+      for (let j = i + 1; j < results.length; j++) {
+        const [x, y] = [results[i].domain, results[j].domain];
+        const [sx, sy] = [secTxt[i], secTxt[j]];
+        // The same contact value: a mailbox or a profile URL has its finding above, a phone number or plain text has none.
+        const sameContacts = [...contacts[i]].filter(([key]) => contacts[j].has(key));
+        const unnamed = sameContacts.filter(([key]) => !contactNamed(x, y, key)).map(([, value]) => value);
+        if (unnamed.length > 0) {
+          addSimilarity(x, y, 10);
+          findings.push(finding('shared-securitytxt-contact', sameCluster(x, y) ? 'low' : 'medium', [x, y],
+            `Same security.txt contact: ${unnamed.slice(0, 3).join(', ')}`,
+            sameCluster(x, y) ? `Expected for same-cluster sites` : `Both security.txt files name the same contact — same person or operator`));
+        }
+        if (sx && sy && sx.key === sy.key && sameContacts.length === 0 && !linkedByIdentity(x, y)) {
+          addSimilarity(x, y, 2);
+          findings.push(finding('shared-securitytxt-shape', 'low', [x, y],
+            `Same security.txt shape: ${sx.label}`,
+            sameCluster(x, y) ? `Expected for same-cluster sites` : `Same fields in the same order, same kind of contact — the files may come from one template`));
+        }
+        const shared = [...ldShapes[i]].filter(([key]) => ldShapes[j].has(key)).map(([, label]) => label).sort();
+        if (shared.length > 0) {
+          addSimilarity(x, y, 2);
+          findings.push(finding('shared-jsonld-shape', 'low', [x, y],
+            `Same JSON-LD shape: ${shared.slice(0, 3).join(', ')}${shared.length > 3 ? ` +${shared.length - 3} more` : ''}`,
+            sameCluster(x, y) ? `Expected for same-cluster sites` : `Same keys and @id fragments, whatever the values — the markup may come from one template`));
+        }
+      }
+    }
+
+    // One finding per address, naming every site that publishes it. A street, PO box or postal
+    // code is a place (medium); a city and country alone is shared by many unrelated sites (low).
+    for (const precise of [true, false]) {
+      const addressMap = new Map<string, { line: string; domains: string[] }>();
+      for (const r of results) {
+        for (const line of (r.html?.jsonLdShapes ?? []).flatMap((s) => (precise ? s.addresses : s.coarseAddresses) ?? [])) {
+          const entry = addressMap.get(line.toLowerCase()) ?? { line, domains: [] };
+          if (!entry.domains.includes(r.domain)) entry.domains.push(r.domain);
+          addressMap.set(line.toLowerCase(), entry);
+        }
+      }
+      for (const { line, domains } of addressMap.values()) {
+        if (domains.length < 2) continue;
+        const oneCluster = domains.every((d) => sameCluster(domains[0], d));
+        domains.forEach((x, i) => domains.slice(i + 1).forEach((y) => addSimilarity(x, y, precise ? 10 : 2)));
+        findings.push(finding('shared-postal-address', oneCluster || !precise ? 'low' : 'medium', domains,
+          precise ? `Shared postal address in JSON-LD: ${line}` : `Shared city and country in JSON-LD: ${line}`,
+          oneCluster ? `Expected for same-cluster sites`
+            : precise ? `${domains.length} sites publish the same address: ${domains.join(', ')}`
+            : `${domains.length} sites name the same city, no street or postal code: ${domains.join(', ')}`));
+      }
+    }
+  }
+
   // ── Shared DNS verification tokens (proves same owner) ──
   const googleVerifMap: Record<string, string[]> = {};
   const msVerifMap: Record<string, string[]> = {};
@@ -1111,7 +1216,22 @@ export function computeCorrelation(
     }
   }
 
-  return { findings, matrix };
+  return { findings: findings.map((f) => raiseCleanAdult(f, clusterMap)), matrix, alsoCounted };
+}
+
+const NEXT_SEVERITY: Record<Severity, Severity> = { low: 'medium', medium: 'high', high: 'critical', critical: 'critical' };
+
+/** One severity step up for a finding that links a site of an adult* cluster with a site outside
+ *  one — the link grey-red separation exists to prevent. A site in no cluster counts as clean, as
+ *  in the content-leak check above. A finding that is critical already is only marked. */
+function raiseCleanAdult(f: CorrelationFinding, clusterMap: Map<string, string>): CorrelationFinding {
+  const adultDomains = f.domains.filter((d) => isAdultCluster(clusterMap.get(d)));
+  if (adultDomains.length === 0 || adultDomains.length === f.domains.length) return f;
+  const severity = NEXT_SEVERITY[f.severity];
+  return {
+    ...f, severity, cleanAdult: true, ...(severity !== f.severity ? { raisedFrom: f.severity } : {}),
+    adultDomains, clusterOf: Object.fromEntries(f.domains.map((d) => [d, clusterMap.get(d) ?? null])),
+  };
 }
 
 /**

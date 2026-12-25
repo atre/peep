@@ -5,6 +5,7 @@ import { loadConfig, requireConfigFile } from './config.js';
 import { configAdoptionNote } from './config.js';
 import { loadFleetFile, adoptFleetPages } from './fleet-config.js';
 import { requireFleetFile } from './fleet-config.js';
+import { headersFileNotes } from './headers-file.js';
 import { cmdScan } from './commands/scan.js';
 import { cmdFleet } from './commands/fleet.js';
 import { cmdCorrelate } from './commands/correlate.js';
@@ -72,6 +73,13 @@ async function main(): Promise<void> {
   // the real production domain).
   if (typeof flags.host === 'string' && flags.host.length > 0) {
     config.scanning.hostOverride = flags.host;
+  }
+
+  // Missing, unreadable or without a rule: a UsageError before any scan.
+  if (flags['headers-file'] !== undefined) for (const note of headersFileNotes(flags['headers-file'])) console.error(note);
+  // --headers-file <path>: a _headers file whose rules are overlaid on the fetched response headers.
+  if (typeof flags['headers-file'] === 'string' && flags['headers-file'].length > 0) {
+    config.scanning.headersFile = flags['headers-file'];
   }
 
   // Warn when a path/query/fragment is silently dropped — peep audits the apex

@@ -1,11 +1,12 @@
 import { scanDomain, type ScanOptions } from '../scanners/index.js';
 import { mapConcurrent } from '../concurrency.js';
-import { evaluateCheck, buildCheckGateOptions, gateHintFlags } from './check.js';
-import { rollupFindings, checkFindings, gateFailureKey } from '../findings.js';
-import { collapseRedirectAliases, foldAliases } from './correlate.js';
+import { evaluateCheck, buildCheckGateOptions, gateHintFlags, isPageCount, findingContext } from './check.js';
+import { rollupFindings, withCheckFindings, gateFailureKey, type FindingContext } from '../findings.js';
+import { collapseRedirectAliases, foldAliases, aliasLabel } from './correlate.js';
 import type { PeepConfig, ScanResult, OutputFormat, Finding } from '../types.js';
-import { c, formatDuration, getCluster, resolveScanningConfig, isAdultCluster, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, isFetchFailedFailure, realErrors, hasNoRegistrableDomain, type EmailAuthCheck } from '../utils.js';
+import { c, formatDuration, resolveScanningConfig, describeHttpStatus, isErrorStatus, emailAuthChecks, parsePagesFlag, isFetchFailedFailure, realErrors, hasNoRegistrableDomain, type EmailAuthCheck } from '../utils.js';
 import { EXIT_USAGE } from '../cli.js';
+import { exitAfterFlush } from '../flush.js';
 
 /**
  * Fleet-wide gate result: `evaluateCheck()` run per domain (same gate as
@@ -40,12 +41,11 @@ export interface FailureRollupEntry {
  * to one domain still gets its own entry (count 1) so nothing is dropped —
  * callers decide how to render the count-1 tail.
  */
-/** Fold each domain's deploy-gate failures into its `findings` so the rollup sees them. */
-export function attachCheckFindings(results: ScanResult[], checkResults: FleetCheckResult[], gateFlags = ''): void {
+/** Fold each domain's deploy-gate failures into its `findings` so the rollup sees them, one entry per fact. */
+export function attachCheckFindings(results: ScanResult[], checkResults: FleetCheckResult[], gateFlags = '', contextOf: (domain: string) => FindingContext = () => ({ cluster: null })): void {
   for (const cr of checkResults) {
-    if (cr.failures.length === 0) continue;
     const r = results.find((x) => x.domain === cr.domain);
-    if (r) r.findings = [...(r.findings ?? []), ...checkFindings(r, cr.failures, gateFlags)];
+    if (r) r.findings = withCheckFindings(r, cr.failures, contextOf(r.domain), gateFlags);
   }
 }
 
@@ -182,28 +182,60 @@ export function buildFleetScanOptions(
   };
 }
 
+/**
+ * Why `fleet --gate` exits 1, or null when it passes. A failure an alias shares with its site counts
+ * once. A failed scanner is a gate failure like any other and is named apart. Read from the gate
+ * results only, so the exit code and `check.results` cannot disagree.
+ */
+export function fleetGateReason(
+  results: FleetCheckResult[],
+  aliases: Array<{ from: string; to: string }> = [],
+): string | null {
+  const rows = foldCheckDetail(results, aliases);
+  const isScanner = (f: string): boolean => f.startsWith('Critical scanner error [');
+  const sites = (pick: (f: string) => boolean): number => new Set(rows.filter((r) => r.failures.some(pick)).map((r) => r.site ?? r.domain)).size;
+  const gates = sites((f) => !isScanner(f));
+  const scanners = sites(isScanner);
+  const parts: string[] = [];
+  if (gates > 0) parts.push(`deploy gates fail on ${gates} site(s)`);
+  if (scanners > 0) parts.push(`a scanner failed on ${scanners} site(s)`);
+  return parts.length > 0 ? parts.join(', ') : null;
+}
+
+/** Gate flags that judge every audited route, not only the root. */
+const ROUTE_GATE_FLAGS = ['require-indexable', 'min-seo', 'require-seo', 'expect-noindex'];
+
 export function resolveFleetDomains(config: PeepConfig, positional: string[]): string[] { return positional.length > 0 ? positional : config.fleet.domains; }
 
 export async function cmdFleet(
   config: PeepConfig,
   flags: Record<string, string | boolean>,
-  positional: string[] = [],
+  positional?: string[],
 ): Promise<ScanResult[]> {
   const format = (flags.format as OutputFormat) || 'text';
-  const domains = resolveFleetDomains(config, positional);
+  const domains = resolveFleetDomains(config, positional ?? []);
   const scanConfig = resolveScanningConfig(flags, config.scanning);
   const quiet = flags.quiet === true || flags.brief === true; // --brief implies -q: summary blocks only
   const verbose = flags.verbose === true;
-  const fleetScanOptions = buildFleetScanOptions(config, flags);
+  // The `fleet` command always passes its positional list, and judges the root's status and index
+  // state whatever --only selected, as `check` does. `correlate` runs this scan without the list:
+  // it keeps exactly the scanners it asked for.
+  const fleetScanOptions = { ...buildFleetScanOptions(config, flags), retainHttp: positional !== undefined };
   // Same deploy-gate `check` runs per domain, reusing its flag parsing
   // (--min-score, --require-security-txt, --min-seo, --require-seo,
   // --require-email-auth, --expect/--prelaunch, --cluster, ...) so `fleet`
   // gets check-style failures for free and they roll up below.
-  const gateOpts = buildCheckGateOptions(flags);
+  // `scanning.only` of the config narrows the scan as --only does, so the gates must know it too.
+  const gateOpts = { ...buildCheckGateOptions(flags), only: fleetScanOptions.only };
 
   if (domains.length === 0) {
     console.error('No domains specified. Add domains to .peeprc or pass them as arguments.');
     process.exit(EXIT_USAGE);
+  }
+
+  const routeGates = ROUTE_GATE_FLAGS.filter((f) => flags[f] !== undefined && flags[f] !== false);
+  if (isPageCount(flags) && fleetScanOptions.pages && routeGates.length > 0) {
+    console.error(`Note: the ${fleetScanOptions.pages} page(s) crawled by --pages ${fleetScanOptions.pages} are not gate-audited: only the root is judged by ${routeGates.map((f) => `--${f}`).join(', ')} — pass --pages /a,/b or --pages all`);
   }
 
   if (format === 'text' && !quiet) {
@@ -241,8 +273,8 @@ export async function cmdFleet(
     const { failures, notes } = evaluateCheck(r.domain, r, config.fleet.clusters, gateOpts);
     return { domain: r.domain, passed: failures.length === 0, failures, notes };
   });
-  attachCheckFindings(results, checkResults, gateHintFlags(flags));
-  const { aliases } = collapseRedirectAliases(results);
+  attachCheckFindings(results, checkResults, gateHintFlags(flags), (d) => findingContext(d, config.fleet.clusters, gateOpts));
+  const { aliases } = collapseRedirectAliases(results, config.fleet.clusters);
   const rollup = rollupCheckFailures(checkResults, aliases);
 
   if (format === 'text') {
@@ -251,15 +283,12 @@ export async function cmdFleet(
     }
     const errCount = results.reduce((sum, r) => sum + realErrors(r.errors).length, 0);
     if (errCount > 0) console.error(`  ${c('yellow', `${errCount} total errors across fleet`)}`);
-    for (const a of aliases) console.error(`${quiet ? '' : '  '}${c('dim', `${a.from} → ${a.to} (same site, counted once)`)}`);
+    for (const a of aliases) console.error(`${quiet ? '' : '  '}${c('dim', `${a.from} → ${a.to} (${aliasLabel(a)}, counted once)`)}`);
 
-    const adultOnClean = results.filter((r) => {
-      if (!r.content?.isAdult) return false;
-      const cluster = getCluster(r.domain, config.fleet.clusters);
-      return cluster && !isAdultCluster(cluster);
-    });
+    const adultOnClean = foldAliases(checkResults.filter((r) => r.failures.some((f) => f.startsWith('Adult content detected'))), aliases);
     if (adultOnClean.length > 0) {
-      console.error(`  ${c('red', `${adultOnClean.length} clean-cluster sites with adult content!`)}`);
+      console.error(`${quiet ? '' : '  '}${c('red', `${adultOnClean.length} clean-cluster site(s) with adult content:`)}`);
+      for (const r of adultOnClean) console.error(`    ${r.domain}`);
     }
 
     const downSites = foldAliases(results.filter((r) => isErrorStatus(r.http?.statusCode)), aliases);
@@ -327,6 +356,14 @@ export async function cmdFleet(
     }
   } else if (format === 'json') {
     console.log(JSON.stringify(fleetEnvelope(results, { results: checkResults, rollup }, aliases), null, 2));
+  }
+
+  const reason = flags.gate === true ? fleetGateReason(checkResults, aliases) : null;
+  if (reason) {
+    console.error(c('red', `\nExit code 1: ${reason}`)); // stderr: JSON on stdout stays as it is
+    // The text report is on stderr, and a pipe there is cut by process.exit just as stdout is.
+    await new Promise<void>((done) => { process.stderr.write('', () => done()); });
+    await exitAfterFlush(1);
   }
 
   return results;

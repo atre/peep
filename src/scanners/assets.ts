@@ -1,6 +1,11 @@
 import { shortHash, isLocalTarget } from '../utils.js';
 import { isFetchAllowed, readCapped, readCappedBuffer } from '../fetch-guard.js';
 import type { AssetResult, ScanningConfig } from '../types.js';
+import { headerDrift, type AssetHeaders } from '../header-drift.js';
+import { loadHeadersFile, overlayHeaders } from '../headers-file.js';
+import { detectAuthGate } from './http.js';
+import { extractTags, hasRel } from './html.js';
+import { loadedScriptSources } from './page-tags.js';
 
 /** Assets are fetched only to hash them — 5 MB is far past any real favicon/CSS/JS. */
 const MAX_ASSET_BYTES = 5 * 1024 * 1024;
@@ -37,7 +42,8 @@ export function isImageBody(buf: Buffer, contentType: string | null): boolean {
   return /^\s*(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(buf.subarray(0, 512).toString('utf8'));
 }
 
-export async function scanAssets(domain: string, html: string, config: ScanningConfig, finalUrl?: string): Promise<AssetResult> {
+/** `pageHeaders`: the root response's headers (lower-cased names), compared with those of the same-origin assets. */
+export async function scanAssets(domain: string, html: string, config: ScanningConfig, finalUrl?: string, pageHeaders?: Record<string, string>): Promise<AssetResult> {
   // Relative hrefs resolve against the page that was served, not the scanned
   // host. Undefined without a redirect: the URLs then stay as they were.
   const base = redirectBase(finalUrl, domain, config.scheme);
@@ -52,6 +58,12 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
     ogImages: [],
   };
 
+  // Headers of every asset answer, for the comparison with the page's.
+  const answers: AssetHeaders[] = [];
+  const record = (kind: AssetHeaders['kind'], url: string, resp: Response) => {
+    answers.push({ kind, url: resp.url || url, headers: Object.fromEntries(resp.headers) });
+  };
+
   // Favicon
   // faviconUrl is only recorded when the file actually exists — the implicit
   // /favicon.ico fallback used to be reported as the favicon even on a 404.
@@ -60,6 +72,7 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
   try {
     const resp = await guardedFetch(faviconUrl, domain, config, finalHostTrust(domain, base, config.scheme));
     if (resp?.ok) {
+      record('favicon', faviconUrl, resp);
       const buf = await readCappedBuffer(resp, MAX_ASSET_BYTES);
       result.faviconUrl = faviconUrl;
       // Hash only a real image: an empty 200 or an HTML catch-all would hash
@@ -73,8 +86,8 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
   }
 
   // External CSS files — always fetch content for font extraction; hash content or URL per config
-  const cssUrls = extractAll(html, /<link[^>]+href=['"]([^'"]+\.css[^'"]*)['"]/gi);
-  const cssContents = await fetchCssContents(cssUrls, domain, config, base);
+  const cssUrls = extractStylesheetUrls(html);
+  const cssContents = await fetchCssContents(cssUrls, domain, config, base, (url, resp) => record('css', url, resp));
   const allCssContent = cssContents.map((c) => c.content).join('\n');
   result.cssHashes = cssContents.map((c) => (
     config.hashContent && c.content
@@ -82,14 +95,26 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
       : { url: c.url, hash: shortHash(c.url), hashOf: 'url' as const }
   ));
 
-  // External JS files
-  const jsUrls = extractAll(html, /<script[^>]+src=['"]([^'"]+\.js[^'"]*)['"]/gi);
-  // Scripts the page loads whose URL has no `.js` (a tag loader, a vendor endpoint): listed, not hashed.
-  result.unnamedScriptCount = Math.max(0, extractAll(html, /<script[^>]+src=['"]([^'"]+)['"]/gi).length - jsUrls.length);
+  // External JS files: every script of the site itself, whatever its path looks
+  // like, and the off-site ones named `.js`. An off-site script without that name
+  // (a tag loader, a vendor endpoint) is listed, not hashed.
+  const scripts = extractScriptSrcs(html).filter((src) => /^https?:/i.test(resolveScript(src, domain, config.scheme, base)?.protocol ?? ''));
+  const jsUrls = scripts.filter((src) => /\.js/i.test(src) || isSameSite(resolveScript(src, domain, config.scheme, base)!, domain, base));
+  result.unnamedScriptCount = scripts.length - jsUrls.length;
   if (config.hashContent) {
-    result.jsHashes = await hashFileContents(jsUrls, domain, config, base);
+    result.jsHashes = await hashFileContents(jsUrls, domain, config, base, (url, resp) => record('js', url, resp));
   } else {
     result.jsHashes = jsUrls.map((url) => ({ url, hash: shortHash(url), hashOf: 'url' as const }));
+  }
+
+  // Behind a login page neither side describes the site.
+  const pageUrl = finalUrl ?? `${config.scheme ?? 'https'}://${domain}/`;
+  if (pageHeaders && !detectAuthGate(pageUrl, pageHeaders)) {
+    const rules = config.headersFile ? loadHeadersFile(config.headersFile).rules : null;
+    const drift = headerDrift(pageUrl, pageHeaders, rules
+      ? answers.map((a) => ({ ...a, headers: overlayHeaders(config.headersFile!, rules, a.headers, { domain, url: a.url, scheme: config.scheme, hostOverride: config.hostOverride }).headers }))
+      : answers);
+    if (drift) result.headerDrift = drift;
   }
 
   // Font families + sources: check both HTML and fetched CSS content
@@ -138,9 +163,36 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
   return result;
 }
 
-function extractFaviconUrl(html: string): string | null {
-  const match = html.match(/<link[^>]+rel=['"](?:shortcut )?icon['"][^>]+href=['"]([^'"]+)['"]/i);
-  return match?.[1] ?? null;
+/** href of the first live `<link>` whose rel holds `icon` (`icon`, `shortcut icon`). */
+export function extractFaviconUrl(html: string): string | null {
+  return extractTags(html, 'link').find((a) => hasRel(a, 'icon') && a.get('href'))?.get('href') ?? null;
+}
+
+/** Distinct `.css` hrefs of the live `<link rel="stylesheet">` tags and of the
+ *  `rel="preload" as="style"` ones (the async-CSS pattern), in document order. */
+export function extractStylesheetUrls(html: string): string[] {
+  const hrefs = extractTags(html, 'link')
+    .filter((a) => hasRel(a, 'stylesheet') || (hasRel(a, 'preload') && a.get('as')?.toLowerCase() === 'style'))
+    .map((a) => a.get('href') ?? '')
+    .filter((href) => /\.css/i.test(href));
+  return [...new Set(hrefs)];
+}
+
+/** `src` of every script the browser loads (the HTML block's list), each once. */
+export function extractScriptSrcs(html: string): string[] {
+  return [...new Set(loadedScriptSources(html))];
+}
+
+function resolveScript(src: string, domain: string, scheme?: 'https' | 'http', base?: string): URL | null {
+  try { return new URL(src, base ?? `${scheme ?? 'https'}://${domain}/`); } catch { return null; }
+}
+
+/** A script of the scanned site: its host, a sub- or parent domain of it, or the host a redirect ended on. */
+function isSameSite(url: URL, domain: string, base?: string): boolean {
+  const host = url.host.toLowerCase();
+  const d = domain.toLowerCase();
+  if (host === d || host.endsWith(`.${d}`) || d.endsWith(`.${host}`)) return true;
+  return base !== undefined && host === new URL(base).host;
 }
 
 /** The host a redirect ended on, trusted like the target itself — only for a local
@@ -182,15 +234,19 @@ async function hashFileContents(
   domain: string,
   config: ScanningConfig,
   base?: string,
+  onAnswer?: (url: string, resp: Response) => void,
 ): Promise<Array<{ url: string; hash: string; hashOf?: 'url' }>> {
   return Promise.all(urls.map(async (href) => {
     const url = resolveUrl(domain, href, config.scheme, base);
     try {
       const resp = await guardedFetch(url, domain, config, finalHostTrust(domain, base, config.scheme));
-      if (resp?.ok) {
+      // An HTML answer is a fallback or login page, not the script.
+      if (resp?.ok && !/^\s*text\/html/i.test(resp.headers.get('content-type') ?? '')) {
+        onAnswer?.(url, resp);
         const text = await readCapped(resp, MAX_ASSET_BYTES);
         return { url: href, hash: shortHash(text) };
       }
+      try { await resp?.body?.cancel(); } catch { /* nothing to release */ }
       return { url: href, hash: shortHash(href), hashOf: 'url' as const };
     } catch {
       return { url: href, hash: shortHash(href), hashOf: 'url' as const };
@@ -203,12 +259,14 @@ async function fetchCssContents(
   domain: string,
   config: ScanningConfig,
   base?: string,
+  onAnswer?: (url: string, resp: Response) => void,
 ): Promise<Array<{ url: string; content: string }>> {
   if (cssUrls.length === 0) return [];
   return Promise.all(cssUrls.map(async (href) => {
     const url = resolveUrl(domain, href, config.scheme, base);
     try {
       const resp = await guardedFetch(url, domain, config, finalHostTrust(domain, base, config.scheme));
+      if (resp?.ok) onAnswer?.(url, resp);
       return { url: href, content: resp?.ok ? await readCapped(resp, MAX_ASSET_BYTES) : '' };
     } catch {
       return { url: href, content: '' };

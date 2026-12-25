@@ -164,8 +164,8 @@ test('CORP: cross-origin → good (public resource sharing)', () => {
 
 // ── HTML comments OPSEC warning ──
 
-test('HTML comments present → warning in results', () => {
-  const r = scanSecurity(EMPTY_HEADERS, { commentCount: 5 });
+test('HTML comments that name internals → warning in results', () => {
+  const r = scanSecurity(EMPTY_HEADERS, { comments: Array.from({ length: 5 }, (_, i) => `TODO: remove part ${i}`) });
   const comments = r.headers.find((h) => h.name === 'HTML comments');
   assert.ok(comments);
   assert.equal(comments!.rating, 'warning');
@@ -173,14 +173,14 @@ test('HTML comments present → warning in results', () => {
 });
 
 test('zero HTML comments → no entry', () => {
-  const r = scanSecurity(EMPTY_HEADERS, { commentCount: 0 });
+  const r = scanSecurity(EMPTY_HEADERS, { comments: [] });
   const comments = r.headers.find((h) => h.name === 'HTML comments');
   assert.equal(comments, undefined);
 });
 
 test('HTML comments do not affect score', () => {
   const without = scanSecurity(GOOD_HEADERS);
-  const withComments = scanSecurity(GOOD_HEADERS, { commentCount: 10 });
+  const withComments = scanSecurity(GOOD_HEADERS, { comments: ['TODO: remove', 'hero section'] });
   assert.equal(without.score, withComments.score);
 });
 
@@ -205,7 +205,8 @@ test('script from self origin → no CSP allowlist warning', () => {
     domain: 'example.com',
   });
   const cspCheck = r.headers.find((h) => h.name === 'CSP script allowlist');
-  assert.equal(cspCheck, undefined, 'No warning when all scripts match self');
+  assert.equal(cspCheck?.rating, 'good', 'No warning when all scripts match self');
+  assert.equal(cspCheck!.detail, '1/1 script origins allowed');
 });
 
 test('script matching CSP wildcard → no warning', () => {
@@ -215,7 +216,8 @@ test('script matching CSP wildcard → no warning', () => {
     domain: 'example.com',
   });
   const cspCheck = r.headers.find((h) => h.name === 'CSP script allowlist');
-  assert.equal(cspCheck, undefined);
+  assert.equal(cspCheck?.rating, 'good');
+  assert.equal(cspCheck!.detail, '1/1 script origins allowed');
 });
 
 test('CSP with https: allows all → no warning', () => {
@@ -225,7 +227,8 @@ test('CSP with https: allows all → no warning', () => {
     domain: 'example.com',
   });
   const cspCheck = r.headers.find((h) => h.name === 'CSP script allowlist');
-  assert.equal(cspCheck, undefined);
+  assert.equal(cspCheck?.rating, 'good');
+  assert.equal(cspCheck!.detail, '1/1 script origins allowed');
 });
 
 test('CSP allowlist does not affect score', () => {

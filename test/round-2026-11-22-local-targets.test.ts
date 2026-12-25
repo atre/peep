@@ -46,8 +46,8 @@ test('isFetchAllowed: a subresource on the port-ful target host is allowed witho
 
 test('CSP allowlist: same-origin scripts on a port-ful target are covered by self; external ones still flagged', () => {
   const headers = { 'content-security-policy': "default-src 'self'; script-src 'self'" };
-  const clean = scanSecurity(headers, { scriptSources: ['/local.js', 'http://127.0.0.1:4393/app.js'], domain: '127.0.0.1:4393' });
-  assert.equal(clean.headers.find((h) => h.name === 'CSP script allowlist'), undefined);
+  const clean = scanSecurity(headers, { scriptSources: ['/local.js', 'http://127.0.0.1:4393/app.js'], domain: '127.0.0.1:4393', pageUrl: 'http://127.0.0.1:4393/' });
+  assert.equal(clean.headers.find((h) => h.name === 'CSP script allowlist')?.detail, '1/1 script origins allowed');
   const mixed = scanSecurity(headers, { scriptSources: ['/local.js', 'https://cdn.example/lib.js'], domain: '127.0.0.1:4393' });
   const row = mixed.headers.find((h) => h.name === 'CSP script allowlist');
   assert.ok(row, 'external script must still be flagged');

@@ -1,41 +1,12 @@
-import { shortHash, escapeRegex } from '../utils.js';
+import { shortHash } from '../utils.js';
 import type { HtmlResult, JsonLdData } from '../types.js';
+import { decodeHtmlEntities, extractTags } from './markup.js';
+import { extractEmails } from './emails.js';
+import { jsonLdBlocks, jsonLdProperties } from './jsonld.js';
+import { loadedScriptSources } from './page-tags.js';
+import { errorPageText } from './soft-404.js';
 
-function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)));
-}
-
-/** One token of a document: a comment (closed or running to the end), a
- *  script/style element with its body, or any other tag. Quoted attribute values
- *  may hold `>`; matching every tag keeps a `<!--` inside one from opening a comment. */
-const TOKEN_RE = /<!--(?:-?>|[\s\S]*?(?:--!?>|$))|<(script|style)(?![^\s/>])[^>]*>[\s\S]*?(?:<\/\1(?![^\s/>])[^>]*>|$)|<([a-z][^\s/<>]*)((?:=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["'])|[^=<>])*)>/gi;
-const ATTR_RE = /([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
-
-/** Attributes of every live `<name …>` tag in document order: any attribute
- *  order, quoted or unquoted values, names lower-cased, entities decoded, the
- *  first of a repeated attribute wins. Markup inside an HTML comment or a
- *  script/style body is not a tag. */
-export function extractTags(html: string, name: 'link' | 'meta'): Array<Map<string, string>> {
-  const out: Array<Map<string, string>> = [];
-  for (const token of html.matchAll(TOKEN_RE)) {
-    if (token[2]?.toLowerCase() !== name) continue;
-    const attrs = new Map<string, string>();
-    for (const a of (token[3] ?? '').matchAll(ATTR_RE)) {
-      const key = a[1]!.toLowerCase();
-      if (!attrs.has(key)) attrs.set(key, decodeHtmlEntities((a[2] ?? a[3] ?? a[4] ?? '').trim()));
-    }
-    out.push(attrs);
-  }
-  return out;
-}
+export { extractTags } from './markup.js';
 
 /** True when a `<link>`'s `rel`, a space-separated token list, holds `rel`. */
 export function hasRel(attrs: Map<string, string>, rel: string): boolean {
@@ -43,24 +14,29 @@ export function hasRel(attrs: Map<string, string>, rel: string): boolean {
 }
 
 export function scanHtml(html: string): HtmlResult {
-  const metaRobots = extractRobotsMetas(html);
+  const metas = extractTags(html, 'meta');
+  const metaRobots = extractRobotsMetas(metas);
   const canonicals = extractLinks(html, 'canonical');
   const jsonLd = extractJsonLd(html);
+  const { issues: jsonLdIssues, hints: jsonLdHints } = jsonLdProperties(html);
   const rawTitle = extractMeta(html, /<title[^>]*>([^<]+)<\/title>/i);
+  const title = rawTitle ? decodeHtmlEntities(rawTitle) : null;
+  const errorPage = errorPageText(html, title);
+  const { emails, sources: emailSources } = extractEmails(html);
   return {
-    title: rawTitle ? decodeHtmlEntities(rawTitle) : null,
-    metaGenerator: extractMetaTag(html, 'generator'),
-    metaViewport: extractMetaTag(html, 'viewport'),
-    metaRating: extractMetaTag(html, 'rating'),
-    metaDescription: extractMetaTag(html, 'description'),
+    title,
+    metaGenerator: metaContent(metas, 'generator'),
+    metaViewport: metaContent(metas, 'viewport'),
+    metaRating: metaContent(metas, 'rating'),
+    metaDescription: metaContent(metas, 'description'),
     metaRobots: metaRobots ?? null,
-    ogTags: extractOgTags(html),
-    twitterCards: extractTwitterCards(html),
+    ogTags: metaMap(metas, 'property', 'og:'),
+    twitterCards: metaMap(metas, 'name', 'twitter:'),
     canonicalUrl: canonicals[0] ?? null,
     ...(canonicals.length > 1 ? { canonicalUrls: canonicals } : {}),
-    scriptSources: extractAttributes(html, /<script[^>]+src=['"]([^'"]+)['"]/gi),
+    scriptSources: loadedScriptSources(html),
     stylesheetSources: extractStylesheets(html),
-    htmlLang: extractAttribute(html, /<html[^>]+lang=['"]([^'"]+)['"]/i),
+    htmlLang: extractHtmlLang(html),
     headStructureHash: hashHeadStructure(html),
     bodyStructureHash: hashBodyStructure(html),
     inlineScriptHashes: extractInlineHashes(
@@ -72,7 +48,11 @@ export function scanHtml(html: string): HtmlResult {
     jsonLd: jsonLd.items,
     ...(jsonLd.errors > 0 ? { jsonLdErrors: jsonLd.errors } : {}),
     formEndpoints: extractFormEndpoints(html),
-    emails: extractEmails(html),
+    emails,
+    ...(emails.length ? { emailSources } : {}),
+    ...(jsonLdIssues.length ? { jsonLdIssues } : {}),
+    ...(jsonLdHints.length ? { jsonLdHints } : {}),
+    ...(errorPage ? { errorPage } : {}),
   };
 }
 
@@ -81,82 +61,34 @@ function extractMeta(html: string, pattern: RegExp): string | null {
   return match?.[1]?.trim() ?? null;
 }
 
-function extractMetaTag(html: string, name: string): string | null {
-  // Match both name= and property= variants
-  // Use quote-aware capture: content="..." only stops at ", content='...' only stops at '
-  // This handles apostrophes in values like "don't" inside double-quoted attributes
-  const esc = escapeRegex(name);
-  const patterns = [
-    new RegExp(`<meta[^>]+name=["']${esc}["'][^>]+content="([^"]*)"`, 'i'),
-    new RegExp(`<meta[^>]+name=["']${esc}["'][^>]+content='([^']*)'`, 'i'),
-    new RegExp(`<meta[^>]+content="([^"]*)"[^>]+name=["']${esc}["']`, 'i'),
-    new RegExp(`<meta[^>]+content='([^']*)'[^>]+name=["']${esc}["']`, 'i'),
-  ];
-  for (const p of patterns) {
-    const match = html.match(p);
-    if (match?.[1]) return decodeHtmlEntities(match[1].trim());
+type Tags = ReturnType<typeof extractTags>;
+
+/** Content of the first non-empty `<meta name="…">` with this name, or null. */
+function metaContent(metas: Tags, name: string): string | null {
+  return metas.find((a) => a.get('name')?.toLowerCase() === name && a.get('content'))?.get('content') ?? null;
+}
+
+/** `<meta property|name="<prefix>…">` tags as name → content. Empty ones are left out
+ *  and the first of a repeated tag wins, as Open Graph prescribes. */
+function metaMap(metas: Tags, attr: 'property' | 'name', prefix: string): Record<string, string> {
+  const tags: Record<string, string> = {};
+  for (const a of metas) {
+    const key = a.get(attr)?.toLowerCase() ?? '';
+    const content = a.get('content');
+    if (key.startsWith(prefix) && key.length > prefix.length && content) tags[key] ??= content;
   }
-  return null;
+  return tags;
 }
 
 /** Every `<meta name="robots">` and `<meta name="googlebot">` content in document
  *  order, joined with ", " — a `noindex` in any one of them is in the result, so
  *  the most restrictive directive wins. Null when the page has none. */
-function extractRobotsMetas(html: string): string | null {
-  const values = extractTags(html, 'meta')
+function extractRobotsMetas(metas: Tags): string | null {
+  const values = metas
     .filter((attrs) => /^(?:robots|googlebot)$/i.test(attrs.get('name') ?? ''))
     .map((attrs) => attrs.get('content') ?? '')
     .filter(Boolean);
   return values.length ? values.join(', ') : null;
-}
-
-function extractOgTags(html: string): Record<string, string> {
-  const tags: Record<string, string> = {};
-  // Quote-aware: match "..." or '...' separately so apostrophes in values don't break capture
-  const patterns = [
-    /<meta[^>]+property="(og:[^"]+)"[^>]+content="([^"]*)"/gi,
-    /<meta[^>]+property='(og:[^']+)'[^>]+content='([^']*)'/gi,
-    /<meta[^>]+content="([^"]*)"[^>]+property="(og:[^"]+)"/gi,
-    /<meta[^>]+content='([^']*)'[^>]+property='(og:[^']+)'/gi,
-  ];
-  for (const re of patterns) {
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(html)) !== null) {
-      if (re.source.startsWith('<meta[^>]+content')) {
-        if (match[2] && match[1]) tags[match[2]] = match[1];
-      } else {
-        if (match[1] && match[2]) tags[match[1]] = match[2];
-      }
-    }
-  }
-  return tags;
-}
-
-function extractTwitterCards(html: string): Record<string, string> {
-  const tags: Record<string, string> = {};
-  // name="twitter:*" content="..." (either attribute order, quote-aware)
-  const patterns = [
-    /<meta[^>]+name="(twitter:[^"]+)"[^>]+content="([^"]*)"/gi,
-    /<meta[^>]+name='(twitter:[^']+)'[^>]+content='([^']*)'/gi,
-    /<meta[^>]+content="([^"]*)"[^>]+name="(twitter:[^"]+)"/gi,
-    /<meta[^>]+content='([^']*)'[^>]+name='(twitter:[^']+)'/gi,
-  ];
-  for (const re of patterns) {
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(html)) !== null) {
-      if (
-        re.source.includes('content=') &&
-        re.source.indexOf('content=') < re.source.indexOf('name=')
-      ) {
-        // content-first pattern: group 1=value, group 2=name
-        if (match[2] && match[1]) tags[match[2]] = match[1];
-      } else {
-        // name-first pattern: group 1=name, group 2=value
-        if (match[1] && match[2]) tags[match[1]] = match[2];
-      }
-    }
-  }
-  return tags;
 }
 
 /** Every distinct href of `<link rel="…">` tags with this rel, in document order. */
@@ -166,15 +98,6 @@ function extractLinks(html: string, rel: string): string[] {
     .map((attrs) => attrs.get('href') ?? '')
     .filter(Boolean);
   return [...new Set(hrefs)];
-}
-
-function extractAttributes(html: string, pattern: RegExp): string[] {
-  const results: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(html)) !== null) {
-    if (match[1]) results.push(match[1]);
-  }
-  return results;
 }
 
 function extractStylesheets(html: string): string[] {
@@ -192,9 +115,10 @@ function extractStylesheets(html: string): string[] {
   return results;
 }
 
-function extractAttribute(html: string, pattern: RegExp): string | null {
-  const match = html.match(pattern);
-  return match?.[1] ?? null;
+/** Language of the `<html>` tag; `xml:lang` stands in on an XHTML page without `lang`. */
+function extractHtmlLang(html: string): string | null {
+  const attrs = extractTags(html, 'html')[0];
+  return attrs?.get('lang') || attrs?.get('xml:lang') || null;
 }
 
 function hashHeadStructure(html: string): string {
@@ -290,37 +214,6 @@ function extractFormEndpoints(html: string): string[] {
   return [...endpoints];
 }
 
-const EMAIL_RE = /[\w.+-]+@[\w-]+\.[\w.-]+/g;
-const MAX_EMAILS = 20;
-
-/** Email addresses exposed anywhere on the page — mailto: links and bare
- *  addresses in body text (nav/footer contact info, unmasked support emails). */
-function extractEmails(html: string): string[] {
-  const emails = new Set<string>();
-  // `\\` excluded: a mailto inside an escaped JSON string (Next.js flight
-  // data, double-encoded JSON-LD) reads `\"mailto:x@y\"` — without it the
-  // trailing backslash lands in the captured address.
-  const mailtoRe = /mailto:([^"'?\s\\]+)/gi;
-  let m: RegExpExecArray | null;
-  while ((m = mailtoRe.exec(html)) !== null) {
-    if (m[1]) emails.add(decodeHtmlEntities(m[1]).toLowerCase());
-  }
-  // Bare addresses in VISIBLE text only — script/style bodies are code, not
-  // contact info (a Sentry DSN's key@host shape would otherwise read as an
-  // exposed email), and a URL's userinfo (https://key@host/…) isn't one either.
-  const text = html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ');
-  let em: RegExpExecArray | null;
-  const bareRe = new RegExp(EMAIL_RE.source, 'g');
-  while ((em = bareRe.exec(text)) !== null) {
-    if (text.slice(Math.max(0, em.index - 2), em.index) === '//') continue;
-    emails.add(em[0].toLowerCase());
-  }
-  return [...emails].slice(0, MAX_EMAILS);
-}
-
 function walkJsonLd(value: unknown, depth: number, out: JsonLdData[]): void {
   if (depth > 5 || value === null || typeof value !== 'object') return;
   if (Array.isArray(value)) {
@@ -346,11 +239,7 @@ function walkJsonLd(value: unknown, depth: number, out: JsonLdData[]): void {
 function extractJsonLd(html: string): { items: JsonLdData[]; errors: number } {
   const results: JsonLdData[] = [];
   let errors = 0;
-  const re = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(html)) !== null) {
-    const raw = match[1]?.trim();
-    if (!raw) continue;
+  for (const raw of jsonLdBlocks(html)) {
     try {
       const data = JSON.parse(raw);
       // Handle both single objects and @graph arrays

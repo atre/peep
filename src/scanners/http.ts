@@ -1,15 +1,18 @@
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { URL as NodeURL } from 'node:url';
-import type { HttpHop, HttpResult } from '../types.js';
+import type { HeadersFileOverlay, HttpHop, HttpResult } from '../types.js';
 import { readCapped } from '../fetch-guard.js';
 import type { ScanningConfig } from '../types.js';
 import { origin } from '../utils.js';
 import { withResolverWarning } from '../resolver.js';
+import { loadHeadersFile, overlayHeaders } from '../headers-file.js';
 
 export interface HttpScanOutput {
   result: HttpResult;
   body: string | null;
+  /** What `--headers-file` changed; absent without the flag. */
+  overlay?: HeadersFileOverlay;
 }
 
 /** Request headers for a scan fetch. Accept-Language is included only when the
@@ -85,6 +88,15 @@ export function asHttpTimeout(e: unknown, url: string, timeoutMs: number): HttpT
     return new HttpTimeoutError(msg, url, { cause: e });
   }
   return null;
+}
+
+/** One error for a scan in which several requests hung: every wait with its URL,
+ *  so the message adds up to the run time. `last` is the error to report as such. */
+export function joinTimeouts(timeouts: HttpTimeoutError[], last: HttpTimeoutError): HttpTimeoutError {
+  if (timeouts.length < 2) return last;
+  const [first, ...rest] = timeouts;
+  const then = rest.map((t) => `, then ${t.message.replace(/^(?:request|connect) timed out /, '')} on ${t.url}`).join('');
+  return new HttpTimeoutError(`${first!.message} on ${first!.url}${then}`, last.url, { cause: last });
 }
 
 /** Timeout for the http:// fallback after the https attempt failed with `firstError`. */
@@ -183,6 +195,7 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
   let currentUrl = url;
   let response: Response | null = null;
   let lastError: unknown = null;
+  const timeouts: HttpTimeoutError[] = [];
   // Tracks the URL that actually produced `response` — needed because a raw
   // (hostOverride) Response built by rawFetchWithHostOverride has no `.url`
   // of its own (only fetch()'s real Response does), and the http-fallback hop
@@ -217,6 +230,7 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
       break;
     } catch (e) {
       lastError = e;
+      if (e instanceof HttpTimeoutError) timeouts.push(e);
       // Try HTTP fallback on first attempt if HTTPS failed
       // (moot when the scan already started on http — currentUrl guard)
       if (hop === 0 && currentUrl.startsWith('https://')) {
@@ -242,8 +256,9 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
           response = res;
           finalRequestUrl = httpUrl;
           break;
-        } catch {
-          // both failed
+        } catch (fallbackError) {
+          // both failed: the https error is the one reported, with the second wait when both hung
+          if (e instanceof HttpTimeoutError && fallbackError instanceof HttpTimeoutError) timeouts.push(fallbackError);
         }
       }
       break;
@@ -254,7 +269,8 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
     // dns.lookup() (used internally by fetch) may have attached a
     // peepResolverWarning when the OS resolver disagreed with the public one —
     // see src/resolver.ts. Surface it so `errors` explains *why*, not just ENOTFOUND.
-    const err = lastError instanceof Error ? lastError : new Error('HTTP request failed');
+    const err = lastError instanceof HttpTimeoutError ? joinTimeouts(timeouts, lastError)
+      : lastError instanceof Error ? lastError : new Error('HTTP request failed');
     throw withResolverWarning(err);
   }
 
@@ -271,7 +287,7 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
   }
 
   // Collect headers as plain object
-  const headers: Record<string, string> = {};
+  let headers: Record<string, string> = {};
   response.headers.forEach((value, key) => {
     headers[key.toLowerCase()] = value;
   });
@@ -283,6 +299,16 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
 
   const finalUrl = response.url || finalRequestUrl || null;
   const authGate = detectAuthGate(finalUrl, headers);
+
+  // --headers-file: every scanner reads the headers the host will send.
+  let overlay: HeadersFileOverlay | undefined;
+  if (config.headersFile) {
+    const { rules } = loadHeadersFile(config.headersFile);
+    ({ headers, overlay } = overlayHeaders(config.headersFile, rules, headers, {
+      domain, url: finalUrl ?? url, scheme: config.scheme, hostOverride: config.hostOverride,
+    }));
+    if (overlay.applied.some((n) => n.toLowerCase() === 'set-cookie')) setCookies.push(headers['set-cookie']!);
+  }
 
   return {
     result: {
@@ -299,7 +325,9 @@ export async function scanHttp(domain: string, config: ScanningConfig): Promise<
       finalUrl,
       acceptLanguage: config.acceptLanguage ?? null,
       ...(authGate ? { authGate } : {}),
+      ...(overlay ? { headersFromFile: overlay.applied } : {}),
     },
     body,
+    ...(overlay ? { overlay } : {}),
   };
 }

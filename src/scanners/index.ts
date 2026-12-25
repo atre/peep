@@ -4,17 +4,26 @@ import { scanHttp, buildRequestHeaders, HttpTimeoutError } from './http.js';
 import { scanTls } from './tls.js';
 import { scanWhois } from './whois.js';
 import { scanHtml, extractTags, hasRel } from './html.js';
+import { extractJsonLdShapes } from '../correlation/shapes.js';
 import { scanAnalytics, mergeAnalytics } from './analytics.js';
 import { scanAssets } from './assets.js';
 import { scanRobotsDetailed } from './robots.js';
 import { scanContent } from './content.js';
 import { scanSecurity, annotateHostDefaults } from './security.js';
-import { scanSeo, pagePathKey } from './seo.js';
+import { findMixedContent, addPageMixedContent } from './mixed-content.js';
+import { readPageScripts } from './security-rows.js';
+import { scanSeo, pagePathKey, rescoreWithLanguages, type SeoInput } from './seo.js';
+import { SiteChecks } from './site-checks.js';
+import { softNotFoundFindings } from './soft-404.js';
+import { jsonLdIdFindings } from './jsonld.js';
 import { scanTech } from './tech.js';
 import type { ScanResult, ScanningConfig, RobotsResult, PageAudit, HreflangAlternate, AnalyticsResult, HtmlResult } from '../types.js';
-import { collectExposedIdentifiers, EXPLICIT_HTTP_TARGET_SKIP_REASON, IP_LITERAL_SKIP_REASON, isIpLiteralDomain, isLocalTarget, rebaseToTarget, origin, DEFAULT_PAGES_LIMIT, routeMatchesGlob } from '../utils.js';
+import { collectExposedIdentifiers, emailAuthChecks, emailLookupError, hasNoRegistrableDomain, EXPLICIT_HTTP_TARGET_SKIP_REASON, IP_LITERAL_SKIP_REASON, isIpLiteralDomain, isLocalTarget, rebaseToTarget, origin, DEFAULT_PAGES_LIMIT, routeMatchesGlob, isRootAudit } from '../utils.js';
 import { mapConcurrent } from '../concurrency.js';
+import { loadHeadersFile, overlayHeaders } from '../headers-file.js';
+import { noindexSource } from '../indexability.js';
 import { toFindings } from '../findings.js';
+import { PEEP_VERSION } from '../version.js';
 
 export interface ScanOptions {
   config: ScanningConfig;
@@ -36,6 +45,8 @@ export interface ScanOptions {
    *  robots meta. No other scanner result appears, and scoring still sees the http
    *  result only when http was selected, so no SEO score changes. */
   retainHttp?: boolean;
+  /** Ask for the og:image even with `skipAssets`: for a caller that skips assets on its own account, not on the user's. */
+  probeOgImage?: boolean;
 }
 
 export const KNOWN_SCANNERS = ['dns', 'http', 'tls', 'whois', 'html', 'analytics', 'assets', 'robots', 'content', 'security', 'tech'] as const;
@@ -56,7 +67,7 @@ export const SELECTABLE_SCANNERS: string[] = [...KNOWN_SCANNERS, ...Object.keys(
 /** `noindex`, or `none` (= noindex, nofollow) as a directive of its own, also
  *  behind a user-agent prefix (`googlebot: none`). The value of a `max-*`
  *  directive (`max-image-preview:none`) is not one. */
-function containsNoindex(value: string | null | undefined): boolean {
+export function containsNoindex(value: string | null | undefined): boolean {
   if (!value) return false;
   return /noindex/i.test(value)
     || value.split(',').some((d) => /^\s*(?:(?!max-)[\w-]+\s*:\s*)?none\s*$/i.test(d));
@@ -109,6 +120,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
     domain,
     url: `${opts.config.scheme ?? 'https'}://${domain}`,
     timestamp: new Date().toISOString(),
+    peepVersion: PEEP_VERSION,
     duration: 0,
     isNoindex: false,
     dns: null,
@@ -135,15 +147,22 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   // HTTP result stored separately so downstream scanners can use headers
   // even when 'http' isn't in --only
   let httpHeaders: Record<string, string> | null = null;
+  let setCookies: string[] = [];
   let xRobotsTag: string | null = null;
   // Final URL of the root response: the canonical and hreflang self-reference are judged against it.
   let finalUrl: string | null = null;
+  // Status of the root response, whatever --only selected: read by the soft-404 note only.
+  let rootStatus: number | null = null;
   const phase1: Promise<void>[] = [];
 
   if (should('dns')) {
     phase1.push(
       scanDns(domain, opts.config.dnsServer)
-        .then((r) => { result.dns = r; })
+        .then((r) => {
+          result.dns = r;
+          const failed = opts.config.scheme !== 'http' ? emailLookupError(r) : null;
+          if (failed) result.errors.push({ scanner: 'dns', error: failed });
+        })
         .catch((e) => { result.errors.push({ scanner: 'dns', error: (e as Error).message }); }),
     );
   }
@@ -154,11 +173,17 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   if (needsHttp) {
     phase1.push(
       scanHttp(domain, opts.config)
-        .then(({ result: httpResult, body }) => {
+        .then(({ result: httpResult, body, overlay }) => {
+          if (overlay) {
+            const { problems } = loadHeadersFile(overlay.file);
+            result.headersFile = problems.length > 0 ? { ...overlay, ignored: problems } : overlay;
+          }
           if (should('http') || opts.retainHttp) result.http = httpResult;
           httpHeaders = httpResult.headers;
+          setCookies = httpResult.setCookies;
           xRobotsTag = httpResult.xRobotsTag;
           finalUrl = httpResult.finalUrl;
+          rootStatus = httpResult.statusCode;
           htmlBody = body;
         })
         .catch((e) => {
@@ -198,7 +223,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
       result.errors.push({ scanner: 'whois', error: IP_LITERAL_SKIP_REASON });
     } else {
       phase1.push(
-        scanWhois(domain)
+        scanWhois(domain, opts.config.timeout)
           .then((r) => { result.whois = r; })
           .catch((e) => { result.errors.push({ scanner: 'whois', error: (e as Error).message }); }),
       );
@@ -238,7 +263,11 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   // Phase 2: HTML-dependent scans (reuse body from HTTP scanner)
   if (htmlBody) {
     if (should('html')) {
-      try { result.html = scanHtml(htmlBody); }
+      try {
+        result.html = scanHtml(htmlBody);
+        const jsonLdShapes = extractJsonLdShapes(htmlBody);
+        if (jsonLdShapes.length > 0) result.html.jsonLdShapes = jsonLdShapes;
+      }
       catch (e) { result.errors.push({ scanner: 'html', error: (e as Error).message }); }
     }
 
@@ -248,7 +277,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
     }
 
     if (should('assets') && !opts.skipAssets) {
-      try { result.assets = await scanAssets(domain, htmlBody, opts.config, finalUrl ?? undefined); }
+      try { result.assets = await scanAssets(domain, htmlBody, opts.config, finalUrl ?? undefined, httpHeaders ?? undefined); }
       catch (e) { result.errors.push({ scanner: 'assets', error: (e as Error).message }); }
     }
 
@@ -265,9 +294,13 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
         // undefined = not judged: robots scanner didn't run, or the fetch failed.
         hasSecurityTxt: result.robots != null && !securityTxtProbe.unknown ? result.robots.securityTxt != null : undefined,
         securityTxt: result.robots?.securityTxtSummary ?? null,
-        commentCount: result.html?.comments.length ?? 0,
+        comments: result.html?.comments ?? [],
         scriptSources: result.html?.scriptSources ?? [],
         domain,
+        pageUrl: finalUrl ?? result.url,
+        setCookies,
+        mixedContent: htmlBody ? findMixedContent(htmlBody, finalUrl, httpHeaders['content-security-policy']) : null,
+        pageScripts: htmlBody ? readPageScripts(htmlBody) : null,
       });
     }
     catch (e) { result.errors.push({ scanner: 'security', error: (e as Error).message }); }
@@ -282,11 +315,16 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   }
   result.isNoindex = containsNoindex(result.html?.metaRobots ?? gateMetaRobots) || containsNoindex(xRobotsTag);
 
-  // SEO scoring (uses html + robots results, no extra network requests)
+  // SEO scoring (uses html + robots results; the one extra request asks for the og:image)
+  const site = new SiteChecks({ domain, config: opts.config, skipAssets: opts.skipAssets && !opts.probeOgImage });
+  let rootSeoInput: SeoInput | null = null;
   if (result.html || result.robots) {
     try {
       const hasHreflang = htmlBody ? hasHreflangLink(htmlBody) : false;
-      result.seo = scanSeo({
+      const rootFacts = result.html && htmlBody && !result.http?.authGate
+        ? await site.root({ html: htmlBody, pageHtml: result.html, finalUrl: finalUrl ?? result.url })
+        : {};
+      rootSeoInput = {
         html: result.html,
         robots: result.robots,
         hasHreflang,
@@ -308,7 +346,10 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
         robotsScanned: result.robots != null,
         ...robotsUnknown,
         noindex: result.isNoindex,
-      });
+        ...rootFacts,
+        responseStatus: rootStatus ?? undefined,
+      };
+      result.seo = scanSeo(rootSeoInput);
     }
     catch (e) { result.errors.push({ scanner: 'seo', error: (e as Error).message }); }
   }
@@ -377,8 +418,12 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   if (pageRoutes.length) {
     try {
       const siteHreflang = [...new Set((htmlBody ? extractHreflang(htmlBody) : []).map((h) => h.lang))];
-      const { audits, analytics: pageAnalytics } = await auditPages(domain, pageRoutes, result.robots, opts.config, result.analytics != null, siteHreflang, opts.expectHreflang ?? [], robotsUnknown, htmlBody && finalUrl ? { url: finalUrl, alternates: extractHreflang(htmlBody) } : null, isLocalTarget(domain, opts.config.scheme), hostOf(result.html?.canonicalUrl));
+      const { audits, analytics: pageAnalytics } = await auditPages(domain, pageRoutes, result.robots, opts.config, result.analytics != null, siteHreflang, opts.expectHreflang ?? [], robotsUnknown, htmlBody && finalUrl ? { url: finalUrl, alternates: extractHreflang(htmlBody) } : null, isLocalTarget(domain, opts.config.scheme), hostOf(result.html?.canonicalUrl), site);
       result.pageAudits = audits;
+      const jsonLdIds = site.jsonLdIds();
+      if (jsonLdIds) result.jsonLdIds = jsonLdIds;
+      if (result.seo && rootSeoInput?.singleLanguage && !site.singleLanguage) result.seo = rescoreWithLanguages(result.seo, { ...rootSeoInput, ...robotsUnknown });
+      addPageMixedContent(result.security, audits, (a) => isRootAudit(a, result.url));
       if (result.analytics) for (const a of pageAnalytics) mergeAnalytics(result.analytics, a);
       if (result.html) {
         const existing = new Set(result.html.formEndpoints);
@@ -396,7 +441,10 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
     }
   }
 
+  const emailAuth = emailAuthChecks(result.dns, hasNoRegistrableDomain(result));
+  if (emailAuth) result.emailAuth = emailAuth;
   result.findings = toFindings(result);
+  result.findings.push(...softNotFoundFindings(result), ...jsonLdIdFindings(result));
   result.duration = Date.now() - start;
   return result;
 }
@@ -445,11 +493,14 @@ async function auditPages(
   /** Local / preview target: a page's canonical is expected on the host the root's canonical names. */
   localTarget = false,
   rootCanonicalHost?: string,
+  /** Holds what the root page already said about languages, JSON-LD ids and its og:image. */
+  site: SiteChecks = new SiteChecks({ domain, config }),
 ): Promise<{ audits: PageAudit[]; analytics: AnalyticsResult[] }> {
   const analytics: AnalyticsResult[] = [];
   // Phase 1 fetches every route; scoring waits until all pages are in, because a
   // one-way hreflang link only shows across pages.
   const fetched = new Map<PageAudit, { html: string; pageHtml: HtmlResult; xRobotsTag: string | null; finalUrl: string; status: number }>();
+  const headerRules = config.headersFile ? loadHeadersFile(config.headersFile).rules : null;
   const audits = await mapConcurrent(routes, PAGE_AUDIT_CONCURRENCY, async (route) => {
     const url = resolvePageUrl(domain, route, config.scheme);
     const audit: PageAudit = {
@@ -477,12 +528,19 @@ async function auditPages(
       }
       audit.statusCode = resp.status;
       audit.ok = resp.ok;
+      // --headers-file: the page is judged by the headers the host will send for it.
+      let headers = Object.fromEntries(resp.headers);
+      if (headerRules && config.headersFile) {
+        const o = overlayHeaders(config.headersFile, headerRules, headers, { domain, url: resp.url || url, scheme: config.scheme, hostOverride: config.hostOverride });
+        headers = o.headers;
+        audit.headersFromFile = o.overlay.applied;
+      }
       if (!resp.ok) return audit;
 
       // A route that is not an HTML page (a sitemap, a feed, an image) is listed,
       // never scored as a page with every tag missing. The declared type decides,
       // unless the body is an HTML document all the same.
-      const mediaType = (resp.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+      const mediaType = (headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
       const declaredHtml = mediaType === '' || mediaType === 'text/html' || mediaType === 'application/xhtml+xml';
       if (!declaredHtml && /^(?:image|audio|video|font)\//.test(mediaType)) {
         audit.notAudited = mediaType;
@@ -495,7 +553,9 @@ async function auditPages(
         return audit;
       }
       audit.hreflang = extractHreflang(html);
-      fetched.set(audit, { html, pageHtml: scanHtml(html), xRobotsTag: resp.headers.get('x-robots-tag'), finalUrl: resp.url || url, status: resp.status });
+      const mixed = findMixedContent(html, resp.url || url, headers['content-security-policy']);
+      if (mixed && mixed.active.length + mixed.passive.length > 0) audit.mixedContent = mixed;
+      fetched.set(audit, { html, pageHtml: scanHtml(html), xRobotsTag: headers['x-robots-tag'] ?? null, finalUrl: resp.url || url, status: resp.status });
     } catch {
       // Individual route fetch failed — return the shell with ok=false.
     }
@@ -509,7 +569,8 @@ async function auditPages(
     ...(root ? [{ label: '/', url: root.url, alternates: root.alternates }] : []),
     ...[...fetched].map(([a, f]) => ({ label: a.route, url: f.finalUrl, alternates: a.hreflang })),
   ];
-  for (const [audit, f] of fetched) {
+  const facts = await site.pages([...fetched].map(([a, f]) => ({ route: a.route, ...f })));
+  for (const [i, [audit, f]] of [...fetched].entries()) {
     const self = pagePathKey(f.finalUrl);
     const oneWay = [...new Set(listers
       .filter((l) => pagePathKey(l.url) !== self
@@ -534,12 +595,19 @@ async function auditPages(
       noindex: isNoindex,
       hreflangExpectedNone: expectHreflang.some((e) => routeMatchesGlob(audit.route, e.glob)),
       route: audit.route,
+      ...facts[i],
+      responseStatus: f.status,
     });
+    if (seo.soft404) audit.soft404 = seo.soft404;
+    // Kept only where Structured Data was scored: on a noindex or legal page the advice does not apply.
+    if (f.pageHtml.jsonLdHints && !seo.skipped?.includes('Structured Data')) audit.jsonLdHints = f.pageHtml.jsonLdHints;
 
     audit.title = f.pageHtml.title;
     audit.htmlLang = f.pageHtml.htmlLang;
     audit.canonicalUrl = f.pageHtml.canonicalUrl;
+    if (f.pageHtml.canonicalUrls) audit.canonicalUrls = f.pageHtml.canonicalUrls;
     audit.isNoindex = isNoindex;
+    if (isNoindex) audit.noindexSource = noindexSource(f.pageHtml.metaRobots, f.xRobotsTag) ?? undefined;
     audit.seoScore = seo.score;
     audit.seoEvaluated = seo.evaluated;
     audit.seoIssues = seo.checks.filter((ch) => ch.rating !== 'good');

@@ -1,6 +1,9 @@
 import type { SeoResult, SeoCheck, HtmlResult, RobotsResult, HreflangAlternate } from '../types.js';
+import { ogImageNote, type OgImageState } from './og-image.js';
+import { softNotFound } from './soft-404.js';
+import { robotsDisallows } from '../indexability.js';
 
-interface SeoInput {
+export interface SeoInput {
   html: HtmlResult | null;
   robots: RobotsResult | null;
   hasHreflang?: boolean;
@@ -51,6 +54,14 @@ interface SeoInput {
   /** Routes that list this page as an hreflang alternate while this page has no
    *  alternate back to them (known under `--pages` only). */
   hreflangOneWay?: string[];
+  /** The scan found one language and no sign of another (`isSingleLanguage`): a page
+   *  without hreflang then skips the check. Unset or false = scored as before. */
+  singleLanguage?: boolean;
+  /** Outcome of the og:image request. Undefined = nothing is said about the file. */
+  ogImage?: OgImageState;
+  /** Status of the page's answer, for the soft-404 note. Separate from `statusCode`,
+   *  which also decides whether HTTPS is scored. */
+  responseStatus?: number;
 }
 
 /** Path of a URL for page comparison: no host, query or hash, and a trailing
@@ -140,6 +151,8 @@ export function scanSeo(input: SeoInput): SeoResult {
   const noindex = input.noindex ?? false;
   const isLegalRoute = input.route ? isLegalUtilityRoute(input.route) : false;
 
+  const hreflangNotApplicable = input.singleLanguage === true && !input.hasHreflang && !input.hreflang?.length && !input.siteHreflang?.length;
+
   // ── HTML-derived checks — only evaluated when the html scanner ran ──
   if (htmlScanned) {
     // ── Title ──
@@ -216,12 +229,16 @@ export function scanSeo(input: SeoInput): SeoResult {
       const required = ['og:title', 'og:description', 'og:image', 'og:type'];
       const present = required.filter((k) => og[k]);
       const missing = required.filter((k) => !og[k]);
-      if (missing.length === 0) {
+      const imageNote = og['og:image'] ? ogImageNote(input.ogImage) : '';
+      if (og['og:image'] && input.ogImage?.state === 'broken') {
+        const also = missing.length ? `; missing: ${missing.join(', ')}` : '';
+        checks.push({ name: 'Open Graph', present: true, value: `${present.length}/${required.length}`, rating: 'bad', detail: `og:image → ${input.ogImage.detail}${also}` });
+      } else if (missing.length === 0) {
         points += ogWeight;
-        checks.push({ name: 'Open Graph', present: true, value: `${present.length}/${required.length}`, rating: 'good', detail: 'All required OG tags present (title, description, image, type)' });
+        checks.push({ name: 'Open Graph', present: true, value: `${present.length}/${required.length}`, rating: 'good', detail: `All required OG tags present (title, description, image, type)${imageNote}` });
       } else if (present.length > 0) {
         points += Math.floor(ogWeight / 2);
-        checks.push({ name: 'Open Graph', present: true, value: `${present.length}/${required.length}`, rating: 'warning', detail: `Missing: ${missing.join(', ')}` });
+        checks.push({ name: 'Open Graph', present: true, value: `${present.length}/${required.length}`, rating: 'warning', detail: `Missing: ${missing.join(', ')}${imageNote}` });
       } else {
         checks.push({ name: 'Open Graph', present: false, value: null, rating: 'missing', detail: 'No OG tags — social media shares will lack rich previews' });
       }
@@ -280,11 +297,15 @@ export function scanSeo(input: SeoInput): SeoResult {
       if (html?.jsonLd?.length && ldErrors > 0) {
         points += Math.floor(ldWeight / 2);
         const types = html.jsonLd.map((j) => j.type).filter(Boolean);
-        checks.push({ name: 'Structured Data', present: true, value: `${html.jsonLd.length} item(s)`, rating: 'warning', detail: `JSON-LD: ${types.join(', ') || 'present'} — ${ldErrorText}` });
+        checks.push({ name: 'Structured Data', present: true, value: `${html.jsonLd.length} item(s)`, rating: 'warning', detail: `JSON-LD: ${types.join(', ') || 'present'} — ${[ldErrorText, ...(html.jsonLdIssues ?? [])].join(', ')}` });
       } else if (html?.jsonLd?.length) {
-        points += ldWeight;
         const types = html.jsonLd.map((j) => j.type).filter(Boolean);
-        checks.push({ name: 'Structured Data', present: true, value: `${html.jsonLd.length} item(s)`, rating: 'good', detail: `JSON-LD: ${types.join(', ') || 'present'}` });
+        const listed = `JSON-LD: ${types.join(', ') || 'present'}`;
+        const issues = html.jsonLdIssues ?? [];
+        points += issues.length ? Math.floor(ldWeight / 2) : ldWeight;
+        const detail = issues.length ? `${listed} — ${issues.join(', ')}`
+          : html.jsonLdHints?.length ? `${listed} (recommended: ${html.jsonLdHints.join(', ')})` : listed;
+        checks.push({ name: 'Structured Data', present: true, value: `${html.jsonLd.length} item(s)`, rating: issues.length ? 'warning' : 'good', detail });
       } else if (ldErrors > 0) {
         checks.push({ name: 'Structured Data', present: true, value: null, rating: 'warning', detail: `${ldErrorText} — no valid structured data` });
       } else {
@@ -294,7 +315,7 @@ export function scanSeo(input: SeoInput): SeoResult {
 
     // ── Hreflang ── (derived from the HTML <head>, so gated with the HTML checks;
     // skipped on noindex pages — doesn't apply)
-    if (!noindex && !input.hreflangExpectedNone) {
+    if (!noindex && !input.hreflangExpectedNone && !hreflangNotApplicable) {
       const hreflangWeight = 5;
       maxPoints += hreflangWeight;
       const alternates = input.hreflang ?? [];
@@ -322,11 +343,14 @@ export function scanSeo(input: SeoInput): SeoResult {
     if (robots?.robotsTxt) {
       maxPoints += robotsWeight;
       const summary = robots.robotsSummary;
-      const blocked = summary?.blocksAll ? 'all crawlers (Disallow: / for *)'
+      // `*` closed while Googlebot's own group lets it in (RFC 9309: a crawler follows its most specific group)
+      const googlebotIn = summary?.blocksAll === true && robotsDisallows(robots.robotsTxt, '/')?.googlebotAllowed === true;
+      const blocked = googlebotIn ? 'crawlers for * (Googlebot is allowed by its own group)'
+        : summary?.blocksAll ? 'all crawlers (Disallow: / for *)'
         : summary?.blockedAgents.some((a) => /^googlebot$/i.test(a)) ? 'Googlebot (Disallow: /)' : null;
       if (blocked && !noindex) {
         // An indexable page behind a robots.txt that shuts the crawler out: it cannot be crawled at all.
-        checks.push({ name: 'robots.txt', present: true, value: 'blocks crawlers', rating: 'bad', detail: `robots.txt blocks ${blocked} — the site cannot be crawled` });
+        checks.push({ name: 'robots.txt', present: true, value: 'blocks crawlers', rating: 'bad', detail: `robots.txt blocks ${blocked} — ${googlebotIn ? 'every other crawler is shut out' : 'the site cannot be crawled'}` });
       } else {
         points += robotsWeight;
         checks.push({ name: 'robots.txt', present: true, value: 'present', rating: 'good', detail: blocked ? `robots.txt found — blocks ${blocked}, as expected on a noindex page` : 'robots.txt found' });
@@ -385,11 +409,22 @@ export function scanSeo(input: SeoInput): SeoResult {
     skipReasons = { 'Structured Data': 'legal/utility page — schema not expected' };
   }
   if (input.hreflangExpectedNone && htmlScanned && !noindex) { skipped = [...(skipped ?? []), 'Hreflang']; skipReasons = { ...(skipReasons ?? {}), Hreflang: 'expected none (--expect-hreflang)' }; }
+  else if (hreflangNotApplicable && htmlScanned && !noindex) { skipped = [...(skipped ?? []), 'Hreflang']; skipReasons = { ...(skipReasons ?? {}), Hreflang: 'not applicable (single-language site)' }; }
+  const soft404 = htmlScanned ? softNotFound(html?.errorPage, input.responseStatus, noindex) : undefined;
   return {
     score, checks, evaluated: checks.length, total: SEO_TOTAL_CHECKS,
     ...(skipped ? { skipped } : {}),
     ...(skipReasons ? { skipReasons } : {}),
+    ...(soft404 ? { soft404 } : {}),
   };
+}
+
+/** Score again after `--pages` found a second language. The Sitemap row keeps what
+ *  `--pages all` wrote into it meanwhile. */
+export function rescoreWithLanguages(previous: SeoResult, input: SeoInput): SeoResult {
+  const next = scanSeo({ ...input, singleLanguage: false });
+  const sitemap = previous.checks.find((c) => c.name === 'Sitemap');
+  return { ...next, checks: next.checks.map((c) => (c.name === 'Sitemap' && sitemap ? sitemap : c)) };
 }
 
 /** Checks a full scan evaluates: 9 HTML-derived + 2 robots-derived + HTTPS. */

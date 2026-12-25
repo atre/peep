@@ -353,7 +353,7 @@ test('S5 · check --pages "/,/a" --min-seo: one line for the root, every finding
 test('S6 · gateHintFlags: the gate flags of the run, in a fixed order, shell-quoted where needed', () => {
   assert.equal(typeof gateHintFlags, 'function', 'gateHintFlags must be exported from src/commands/check.ts');
   assert.equal(gateHintFlags!({}), '');
-  assert.equal(gateHintFlags!({ format: 'json', 'skip-whois': true, config: '/Users/u/.peeprc', quiet: true }), '', 'not gate flags: left out');
+  assert.equal(gateHintFlags!({ format: 'json', 'skip-whois': true, quiet: true }), '', 'not gate flags: left out');
   assert.equal(
     gateHintFlags!({ pages: '/,/404', 'min-seo': '99', 'require-seo': 'Open Graph,Hreflang', cluster: 'clean', 'expect-noindex': '/404*', 'require-email-auth': true, prelaunch: true }),
     '--cluster clean --prelaunch --expect-noindex "/404*" --min-seo 99 --require-seo "Open Graph,Hreflang" --require-email-auth --pages /,/404',

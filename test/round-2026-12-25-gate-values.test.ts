@@ -223,6 +223,10 @@ test('robots.txt: Disallow / for * or for Googlebot is bad; a path rule or anoth
   assert.match(rate('User-agent: *\nDisallow: /\n')?.detail ?? '', /blocks all crawlers/);
   assert.equal(rate('User-agent: Googlebot\nDisallow: /\n')?.rating, 'bad');
   assert.match(rate('User-agent: googlebot\nDisallow: /\n')?.detail ?? '', /blocks Googlebot/);
+  // round 2026-12-25b: `*` closed, Googlebot let in by its own group — still bad, and it says who is shut out
+  const googlebotIn = rate('User-agent: *\nDisallow: /\n\nUser-agent: Googlebot\nAllow: /\n');
+  assert.equal(googlebotIn?.rating, 'bad');
+  assert.equal(googlebotIn?.detail, 'robots.txt blocks crawlers for * (Googlebot is allowed by its own group) — every other crawler is shut out');
   assert.equal(rate('User-agent: *\nDisallow: /admin/\n')?.rating, 'good');
   assert.equal(rate('User-agent: GPTBot\nDisallow: /\n')?.rating, 'good');
   assert.equal(rate('User-agent: *\nDisallow: /\n', { noindex: true })?.rating, 'good', 'a noindex page behind a closed robots.txt is consistent');
@@ -371,6 +375,7 @@ test('--pages all on a preview: the sitemap named on the production host is read
     '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\nSitemap: https://site.example/sitemap-index.xml\n' },
     '/sitemap-index.xml': { type: 'application/xml', body: '<?xml version="1.0"?><urlset><url><loc>https://site.example/</loc></url><url><loc>https://site.example/about/</loc></url></urlset>' },
     '/about/': page('', { canonical: 'https://site.example/about/' }),
+    '/og.png': { type: 'image/png', body: 'png' }, // without it the Open Graph row says "og:image not verified"
   });
   try {
     const before = await scanDomain(s.target, scanOpts({ only: ['http', 'html', 'robots'] }));

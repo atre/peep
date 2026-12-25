@@ -236,11 +236,17 @@ test('scanDns: a name that exists without records, an IP literal and a single la
 
 // ── utils: labels and advice ────────────────────────────────────────────
 
-test('exposed identifiers: an address found on the page is labelled "HTML page", whatever markup held it', () => {
+test('exposed identifiers: an address found on the page is labelled by how it is written; JSON without emailSources says "HTML page"', () => {
   const r = scan({ html: { emails: ['hi@a.example', 'jane.doe@a.example'], jsonLd: [], twitterCards: {} } as unknown as ScanResult['html'] });
   assert.deepEqual(collectExposedIdentifiers(r), [
     { kind: 'email', value: 'hi@a.example', source: 'HTML page' },
     { kind: 'email', value: 'jane.doe@a.example', source: 'HTML page' },
+  ]);
+  r.html!.emailSources = { 'hi@a.example': ['mailto', 'text'], 'jane.doe@a.example': ['obfuscated'] };
+  assert.deepEqual(collectExposedIdentifiers(r), [
+    { kind: 'email', value: 'hi@a.example', source: 'HTML mailto' },
+    { kind: 'email', value: 'hi@a.example', source: 'HTML text' },
+    { kind: 'email', value: 'jane.doe@a.example', source: 'HTML obfuscated' },
   ]);
 });
 
@@ -338,7 +344,7 @@ test('jsFilesLine: scripts with no .js name are counted as not hashed', () => {
   const assets = { jsHashes: [{ url: '/js/app.js', hash: 'aaaaaaaaaaaa' }, { url: 'https://cdn.vendor.example/lib.js', hash: 'bbbbbbbbbbbb' }] };
   assert.equal(
     line(assets, { scriptSources: ['/js/app.js', 'https://cdn.vendor.example/lib.js', 'https://tags.vendor.example/tag/abc', 'https://tags.vendor.example/loader?id=1'] }),
-    'JS files: 2 — /js/app.js, cdn.vendor.example/lib.js; 2 more script(s) without a .js name are not hashed',
+    'JS files: 2 — /js/app.js, cdn.vendor.example/lib.js; 2 more off-site script(s) without a .js name are not hashed',
   );
   assert.equal(line(assets, { scriptSources: ['/js/app.js', 'https://cdn.vendor.example/lib.js'] }), 'JS files: 2 — /js/app.js, cdn.vendor.example/lib.js');
   assert.equal(line(assets, null), 'JS files: 2 — /js/app.js, cdn.vendor.example/lib.js', 'html not scanned: no claim about other scripts');
@@ -441,7 +447,7 @@ test('scan text: overrides, inherited CAA, asset counts, final-URL notes, partia
   has('  Host: prod.example (--host) — sent as TLS SNI and HTTP Host; DNS records are those of www.a.example');
   has('  Resolver: 192.0.2.53 (--dns)');
   has('    CAA: inherited from a.example — issue ca.example');
-  has('    JS files: 1 — /js/app.js; 2 more script(s) without a .js name are not hashed');
+  has('    JS files: 1 — /js/app.js; 2 more off-site script(s) without a .js name are not hashed');
   has('    Images: 6 in page + 4 inline SVG + 1 OG/meta');
   assert.equal(lines.filter((l) => l === '    headers/SEO from final URL https://a.example/').length, 2, 'once under Security Headers, once under SEO');
   has('    not evaluated: robots.txt, Sitemap, HTTPS');

@@ -113,6 +113,7 @@ test('parseWhois: a filled answer parses as before — indented labels, CRLF, pr
     expiryDate: '2027-11-21T10:00:00Z',
     nameservers: ['ns1.a.example', 'ns2.a.example'],
     registrantOrg: 'Example Org',
+    registrantState: null,
     registrantCountry: 'UA',
     dnssec: 'signedDelegation',
   });
@@ -269,7 +270,10 @@ test('whoisDnssecLine: unsigned on a one-click DNS host names the registry state
     warn: true,
   });
   assert.doesNotMatch(line.text, /supports one-click DNSSEC; enabling it/);
-  // No known one-click host, or a signed zone: the plain fact, no warning.
-  assert.deepEqual(whoisDnssecLine!('unsigned', ['ns-1.awsdns-01.org']), { text: 'DNSSEC: unsigned', warn: false });
+  // No known one-click host: the same warning without the provider hint. A signed zone: the plain fact.
+  assert.deepEqual(whoisDnssecLine!('unsigned', ['ns-1.awsdns-01.org']), {
+    text: 'DNSSEC: unsigned at the registry — either DNSSEC is off at the DNS host, or its DS record has not reached the registry',
+    warn: true,
+  });
   assert.deepEqual(whoisDnssecLine!('signedDelegation', ['ns1.ns.cloudflare.com']), { text: 'DNSSEC: signedDelegation', warn: false });
 });

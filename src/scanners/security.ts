@@ -1,4 +1,7 @@
-import type { SecurityResult, SecurityHeader, SecurityTxtSummary } from '../types.js';
+import type { MixedContent, SecurityResult, SecurityHeader, SecurityTxtSummary } from '../types.js';
+import { mixedContentRow } from './mixed-content.js';
+import { commentRow, cookieRow } from './security-rows.js';
+import type { ExternalScript, PageScripts } from './security-rows.js';
 
 interface HeaderCheck {
   name: string;
@@ -130,7 +133,7 @@ const HEADER_CHECKS: HeaderCheck[] = [
   },
 ];
 
-/** Rows that move the score: the header checks above and security.txt. Every other row (ACAO, HTML comments, CSP script allowlist) is informational. */
+/** Rows that move the score: the header checks above and security.txt. Every other row (CORS, cookies, mixed content, HTML comments, the CSP allowlists) moves no score. */
 export const SCORED_SECURITY_ROWS: readonly string[] = [...HEADER_CHECKS.map((check) => check.name), 'security.txt'];
 
 /** What makes a published security.txt invalid under RFC 9116, which requires
@@ -146,14 +149,34 @@ export function securityTxtProblems(summary: SecurityTxtSummary): string[] {
 
 export function scanSecurity(
   headers: Record<string, string>,
-  opts?: { hasSecurityTxt?: boolean; securityTxt?: SecurityTxtSummary | null; commentCount?: number; scriptSources?: string[]; domain?: string },
+  opts?: {
+    hasSecurityTxt?: boolean;
+    securityTxt?: SecurityTxtSummary | null;
+    /** Text of the page's HTML comments (html.comments). */
+    comments?: string[];
+    scriptSources?: string[];
+    domain?: string;
+    /** Final URL of the root response: what `'self'` means, and whether it was https. */
+    pageUrl?: string | null;
+    setCookies?: string[];
+    mixedContent?: MixedContent | null;
+    pageScripts?: PageScripts | null;
+  },
 ): SecurityResult {
   const results: SecurityHeader[] = [];
   let points = 0;
   let maxPoints = 0;
+  const pageUrl = opts?.pageUrl ?? (opts?.domain ? `https://${opts.domain}/` : null);
+  const plainHttp = /^http:/i.test(pageUrl ?? '');
 
   for (const check of HEADER_CHECKS) {
     const value = headers[check.header] ?? null;
+    if (plainHttp && value && check.name === 'Strict-Transport-Security') {
+      // A header browsers ignore: a fact, and the same score as sending none.
+      results.push({ name: check.name, present: true, value, rating: 'good', info: true, detail: 'sent over plain http — browsers ignore it (RFC 6797 §8.1)' });
+      maxPoints += 15;
+      continue;
+    }
     const { rating, detail } = check.evaluate(value);
     results.push({
       name: check.name,
@@ -218,46 +241,25 @@ export function scanSecurity(
     });
   }
 
-  // HTML comments present — OPSEC warning (informational, no score impact)
-  if (opts?.commentCount && opts.commentCount > 0) {
+  // Browsers refuse a credentialed response whose ACAO is `*`: the pair never works.
+  if (corsHeader?.trim() === '*' && headers['access-control-allow-credentials']?.trim() === 'true') {
     results.push({
-      name: 'HTML comments',
+      name: 'Access-Control-Allow-Credentials',
       present: true,
-      value: `${opts.commentCount} comment(s)`,
+      value: 'true',
       rating: 'warning',
-      detail: `${opts.commentCount} HTML comment(s) present — may leak internal structure or names`,
+      detail: 'true together with Access-Control-Allow-Origin: * — browsers refuse this pair, so the CORS config is broken; name the allowed origin or drop credentials',
     });
   }
 
-  // CSP script allowlist cross-reference (informational, no score impact)
-  if (opts?.scriptSources?.length && opts.domain) {
-    const cspRaw = headers['content-security-policy'];
-    if (cspRaw) {
-      const directives = parseCspDirectives(cspRaw);
-      const scriptSrc = directives['script-src'] ?? directives['default-src'] ?? [];
-      const cspOrigins = parseCspOrigins(scriptSrc);
-      const unlisted: string[] = [];
-      for (const src of opts.scriptSources) {
-        if (!isOriginAllowedByCsp(src, opts.domain, cspOrigins)) {
-          try {
-            unlisted.push(new URL(src, `https://${opts.domain}`).hostname);
-          } catch {
-            unlisted.push(src);
-          }
-        }
-      }
-      const unique = [...new Set(unlisted)];
-      if (unique.length > 0) {
-        results.push({
-          name: 'CSP script allowlist',
-          present: true,
-          value: unique.join(', '),
-          rating: 'warning',
-          detail: `Script(s) loaded from origin(s) not in CSP: ${unique.join(', ')}`,
-        });
-      }
-    }
-  }
+  // The rows below come from the page and its cookies; none of them moves the score.
+  const pageRows = [
+    cookieRow(opts?.setCookies ?? [], /^https:/i.test(pageUrl ?? '')),
+    opts?.mixedContent ? mixedContentRow([{ route: '/', found: opts.mixedContent }]) : null,
+    commentRow(opts?.comments ?? [], opts?.domain),
+    ...(pageUrl ? cspAllowlistRows(headers['content-security-policy'], pageUrl, opts?.scriptSources ?? [], opts?.pageScripts) : []),
+  ];
+  for (const row of pageRows) if (row) results.push(row);
 
   const score = maxPoints === 0 ? 100 : Math.round((points / maxPoints) * 100);
 
@@ -266,6 +268,7 @@ export function scanSecurity(
     headers: results,
     formProviders: extractCspFormProviders(headers),
     reportEndpoints: extractReportEndpoints(headers),
+    ...(opts?.mixedContent && opts.mixedContent.active.length + opts.mixedContent.passive.length > 0 ? { mixedContent: opts.mixedContent } : {}),
   };
 }
 
@@ -384,57 +387,125 @@ export function extractCspFormProviders(headers: Record<string, string>): string
 
 /** Parse a CSP header value into a map of directive name → value tokens (lowercased). */
 export function parseCspDirectives(csp: string): Record<string, string[]> {
+  return cspDirectives(csp.toLowerCase());
+}
+
+/** The same map with values as written: a nonce or a hash is case-sensitive. */
+function cspDirectives(csp: string): Record<string, string[]> {
   const map: Record<string, string[]> = {};
   for (const directive of csp.split(';')) {
-    const tokens = directive.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const tokens = directive.trim().split(/\s+/).filter(Boolean);
     if (tokens.length === 0) continue;
-    const name = tokens[0];
+    const name = tokens[0]!.toLowerCase();
     if (!(name in map)) map[name] = tokens.slice(1);
   }
   return map;
 }
 
-function parseCspOrigins(tokens: string[]): { origins: string[]; hasSelf: boolean; allowsAll: boolean } {
-  const origins: string[] = [];
-  let hasSelf = false;
-  let allowsAll = false;
-
-  for (const token of tokens) {
-    if (token === "'self'") hasSelf = true;
-    else if (token === '*' || token === 'https:' || token === 'http:') allowsAll = true;
-    else if (token.startsWith("'")) continue; // 'unsafe-inline', 'nonce-...', 'sha256-...', etc.
-    else if (token.startsWith('data:') || token.startsWith('blob:')) continue;
-    else origins.push(token.replace(/^https?:\/\//, ''));
-  }
-
-  return { origins, hasSelf, allowsAll };
+/** Source list of the first directive in `names` that a policy has; undefined = the policy does not restrict it. */
+function cspSources(policy: Record<string, string[]>, names: string[]): string[] | undefined {
+  for (const name of names) if (Object.hasOwn(policy, name)) return policy[name];
+  return undefined;
 }
 
-function isOriginAllowedByCsp(
-  scriptUrl: string,
-  domain: string,
-  cspOrigins: { origins: string[]; hasSelf: boolean; allowsAll: boolean },
-): boolean {
-  if (cspOrigins.allowsAll) return true;
+/** The two rows that compare the page with its own CSP: script origins against
+ *  `script-src`, vendor API hosts against `connect-src`. */
+function cspAllowlistRows(csp: string | undefined, pageUrl: string, scriptSources: string[], scripts?: PageScripts | null): SecurityHeader[] {
+  let self: URL;
+  try { self = new URL(pageUrl); } catch { return []; }
+  if (!csp) return [];
+  // Several CSP headers arrive joined by commas; each one is enforced.
+  const policies = csp.split(',').map(parseCspDirectives);
+  const rows: SecurityHeader[] = [];
 
-  let hostname: string;
-  let hostWithPort: string;
-  try {
-    const u = new URL(scriptUrl, `https://${domain}`);
-    hostname = u.hostname.toLowerCase();
-    hostWithPort = u.host.toLowerCase();
-  } catch {
-    return true; // Can't parse — don't flag
+  const scriptLists = csp.split(',').map(cspDirectives).flatMap((p) => {
+    const list = cspSources(p, ['script-src-elem', 'script-src', 'default-src']);
+    return list ? [{ raw: list, tokens: list.map((t) => t.toLowerCase()) }] : [];
+  });
+  // 'strict-dynamic' makes the browser ignore hosts: an origin check says nothing.
+  if (scriptLists.length > 0 && !scriptLists.some((list) => list.tokens.includes("'strict-dynamic'"))) {
+    const origins = new Map<string, { host: string; allowed: boolean }>();
+    for (const src of scriptSources) {
+      let url: URL;
+      try { url = new URL(src, self); } catch { continue; }
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
+      // The same URL can stand in two tags, one with the nonce and one without.
+      const tags = scripts?.external.filter((s) => s.src === src) ?? [];
+      const allowed = scriptLists.every((list) => cspAllows(list.tokens, url, self) || (tags.length > 0 && tags.every((t) => cspVouches(list.raw, t))));
+      const seen = origins.get(url.origin);
+      origins.set(url.origin, { host: url.hostname, allowed: allowed && (seen?.allowed ?? true) });
+    }
+    const unlisted = [...new Set([...origins.values()].filter((o) => !o.allowed).map((o) => o.host))];
+    if (unlisted.length > 0) {
+      rows.push({
+        name: 'CSP script allowlist',
+        present: true,
+        value: unlisted.join(', '),
+        rating: 'warning',
+        detail: `Script(s) loaded from origin(s) not in CSP: ${unlisted.join(', ')}`,
+      });
+    } else if (origins.size > 0) {
+      const count = `${origins.size}/${origins.size}`;
+      rows.push({ name: 'CSP script allowlist', present: true, value: count, rating: 'good', detail: `${count} script origins allowed` });
+    }
   }
 
-  // 'self' matches same domain
-  if (cspOrigins.hasSelf && (hostname === domain.toLowerCase() || hostWithPort === domain.toLowerCase())) return true;
-
-  for (const origin of cspOrigins.origins) {
-    if (origin === hostname) return true;
-    // Wildcard: *.example.com matches sub.example.com
-    if (origin.startsWith('*.') && hostname.endsWith(origin.slice(1))) return true;
+  const blocked = new Map<string, string>();
+  for (const { vendor, url: raw } of scripts?.endpoints ?? []) {
+    let url: URL;
+    try { url = new URL(raw); } catch { continue; }
+    for (const policy of policies) {
+      const list = cspSources(policy, ['connect-src', 'default-src']);
+      if (list && !cspAllows(list, url, self)) {
+        blocked.set(`${vendor} → ${url.hostname}`, Object.hasOwn(policy, 'connect-src') ? 'connect-src' : 'default-src, the connect-src fallback');
+      }
+    }
   }
+  if (blocked.size > 0) {
+    const hosts = [...blocked.keys()].join(', ');
+    rows.push({
+      name: 'CSP vendor hosts',
+      present: true,
+      value: hosts,
+      rating: 'warning',
+      detail: `CSP blocks the API host of a vendor on this page: ${hosts} (not in ${[...new Set(blocked.values())].join(' / ')})`,
+    });
+  }
+  return rows;
+}
 
-  return false;
+/** True when a source list allows a script tag whatever its host: the list holds its
+ *  nonce, or every integrity hash of the tag. */
+function cspVouches(tokens: string[], script: ExternalScript): boolean {
+  // A hash may be written in base64url on either side; a nonce is compared as it stands.
+  const same = (kind: string, value: string): string => (kind === 'nonce' ? value : value.replace(/-/g, '+').replace(/_/g, '/'));
+  const holds = (kind: string, value: string): boolean => tokens.some((token) => {
+    const m = /^'([a-z\d]+)-(.+)'$/i.exec(token);
+    return m !== null && m[1]!.toLowerCase() === kind && same(kind, m[2]!) === same(kind, value);
+  });
+  if (script.nonce && holds('nonce', script.nonce)) return true;
+  return script.hashes.length > 0 && script.hashes.every((h) => holds(h.algorithm, h.value));
+}
+
+/** True when a source list allows the origin of `url` on a page at `self`. Paths
+ *  in a source are not compared: this is an origin check. */
+function cspAllows(tokens: string[], url: URL, self: URL): boolean {
+  const schemeOk = (wanted: string): boolean =>
+    url.protocol === wanted || (wanted === 'http:' && url.protocol === 'https:');
+  const portOf = (u: URL): string => u.port || (u.protocol === 'https:' ? '443' : '80');
+  return tokens.some((token) => {
+    if (token === '*') return true;
+    if (token === "'self'") {
+      return url.hostname === self.hostname && schemeOk(self.protocol) && (url.port === self.port || (!url.port && !self.port));
+    }
+    if (token.startsWith("'")) return false;
+    if (/^[a-z][a-z\d+.-]*:$/.test(token)) return schemeOk(token);
+    const m = /^(?:([a-z][a-z\d+.-]*:)\/\/)?(\*|\[[^\]]+\]|(?:\*\.)?[^:/*[\]]+)(?::(\d+|\*))?(?:\/.*)?$/.exec(token);
+    if (!m) return false;
+    const [, scheme, host, port] = m as unknown as [string, string | undefined, string, string | undefined];
+    if (!schemeOk(scheme ?? self.protocol)) return false;
+    if (host !== '*' && !(host.startsWith('*.') ? url.hostname.endsWith(host.slice(1)) : url.hostname === host)) return false;
+    if (port === '*') return true;
+    return port ? portOf(url) === port || (port === '80' && portOf(url) === '443') : !url.port;
+  });
 }

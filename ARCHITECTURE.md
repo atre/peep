@@ -23,7 +23,10 @@ over the collected `ScanResult[]` — it never issues requests of its own.
 ## Scanner phases
 
 Phases exist because later scanners consume earlier output rather than re-fetching.
-The HTTP scanner returns the response body, and phases 2 and 3 reuse it.
+The HTTP scanner returns the response body, and phases 2 and 3 reuse it. With
+`--headers-file`, the HTTP scanner overlays the file on the response headers
+before any later scanner reads them. The SEO step makes one request of its own
+per distinct `og:image`.
 
 ```
 Phase 1  (parallel, network)      dns · http · tls · whois · robots
@@ -50,25 +53,44 @@ peep/
 │   ├── concurrency.ts        # Semaphore + mapConcurrent + rate limiting
 │   ├── utils.ts              # Hashing, colors, cluster helpers, output files, email-auth checks
 │   ├── types.ts              # Shared result types for every scanner (+ fleet Finding)
-│   ├── findings.ts           # ScanResult → findings[] in the fleet Finding shape (sec:/seo:/email:)
+│   ├── findings.ts           # ScanResult → findings[] in the fleet Finding shape (sec:/seo:/email:/scan:/content:/check:)
 │   ├── fleet-config.ts       # fleet.yaml (domains/pages/locales/viewports), shared with looksy/texter/trusty
 │   ├── fetch-guard.ts        # Outbound fetch guard (see below)
+│   ├── headers-file.ts       # --headers-file: parse a _headers file, overlay it on response headers
+│   ├── header-drift.ts       # Security headers of same-origin assets vs the page's
+│   ├── indexability.ts       # --require-indexable: route verdicts, noindex source, canonical host
+│   ├── robots-rules.ts       # RFC 9309 robots.txt matcher, the one behind every robots verdict
+│   ├── platform-hosts.ts     # Hosting suffixes whose DNS the site owner cannot edit (pages.dev, …)
+│   ├── flush.ts              # Exit only after stdout has drained (piped output)
+│   ├── version.ts            # Version from package.json, written to every result as peepVersion
 │   ├── scanners/
 │   │   ├── index.ts          # Orchestrator — phase ordering, per-scanner isolation
-│   │   ├── dns.ts            # A/AAAA/MX/TXT/NS/CNAME/CAA, SPF + DMARC parsing, DKIM selector probe
+│   │   ├── dns.ts            # A/AAAA/MX/TXT/NS/CNAME/CAA, SPF + DMARC parsing, DKIM selectors + key size, MTA-STS/TLS-RPT/BIMI
+│   │   ├── svcb.ts           # HTTPS record (TYPE65) query and parser over UDP
 │   │   ├── http.ts           # Status, headers, timing, redirect chain, cookies
 │   │   ├── tls.ts            # Issuer, SAN list, protocol, cipher, expiry
-│   │   ├── whois.ts          # Registrar/registrant, RDAP fallback
+│   │   ├── whois.ts          # Registrar/registrant, RDAP fallback, one lookup per registrable domain
 │   │   ├── robots.ts         # robots.txt, ads.txt, security.txt, sitemaps
 │   │   ├── html.ts           # Meta/OG/Twitter, JSON-LD, structure hashes, forms
+│   │   ├── markup.ts         # Tag, attribute and entity parsing for link/meta/a
+│   │   ├── page-tags.ts      # Every live start tag in order, for the security rows
+│   │   ├── emails.ts         # Addresses in mailto links, text and obfuscated forms
+│   │   ├── jsonld.ts         # Required/recommended properties per type, @id map across pages
+│   │   ├── soft-404.ts       # 2xx pages that read as an error page
+│   │   ├── languages.ts      # Single-language detection for the Hreflang check
+│   │   ├── og-image.ts       # One request per og:image, through the fetch guard
+│   │   ├── site-checks.ts    # Facts that need all audited pages: languages, og:image, @id
 │   │   ├── analytics.ts      # GA4, GTM, pixels, 40+ vendor account IDs, subpage merge
 │   │   ├── assets.ts         # Favicon/CSS/JS hashes, fonts, images
 │   │   ├── content.ts        # Grey-red scoring, affiliate + ad network detection
 │   │   ├── security.ts       # Security-header score, CSP analysis, CORS, report collectors
+│   │   ├── security-rows.ts  # Cookie and HTML-comment rows, vendor hosts named in scripts
+│   │   ├── mixed-content.ts  # http:// subresources of https pages
 │   │   ├── tech.ts           # Framework/CDN/host/server fingerprinting
 │   │   └── seo.ts            # Derived SEO score over html + robots
 │   ├── correlation/
 │   │   ├── matrix.ts         # Pairwise + fleet-wide finding generation
+│   │   ├── shapes.ts         # security.txt and JSON-LD template shapes, postal addresses
 │   │   └── scoring.ts        # Isolation score, report assembly, formatting
 │   ├── commands/
 │   │   ├── scan.ts           # One or more explicit domains
@@ -83,14 +105,14 @@ peep/
 │       ├── affiliate-networks.ts
 │       ├── ad-networks.ts
 │       └── analytics-ids.ts
-├── test/                     # node --test, 54 files
+├── test/                     # node --test, 73 files
 ├── .github/workflows/ci.yml
 ├── CLAUDE.md                 # AI assistant project instructions
 ├── ARCHITECTURE.md           # This file
 └── README.md
 ```
 
-**36 source files, ~12,900 lines, 912 tests.**
+**55 source files, ~17,500 lines, 1199 tests.**
 
 ## Data flow
 
@@ -116,7 +138,9 @@ parseArgs(argv)
      │                          └─ buildReport() ─> isolation score 0-100
      │
      ├─ diff <a> <b>   ──> compare two JSON snapshots, no network
-     └─ check <domain> ──> single scan ─> pass/fail gate
+     │                     (--fail-on-regression ─> exit 1)
+     ├─ check <domain> ──> single scan ─> pass/fail gate
+     └─ fleet --gate   ──> the same gate over every domain
 ```
 
 ## Correlation model
@@ -132,14 +156,22 @@ workspace/site keys (Intercom, reCAPTCHA, HubSpot, …) are `high`, and
 site-local counters (Matomo `idsite`) are ignored. `DNS:*` entries are TXT
 tokens already covered by `shared-dns-txt`.
 
-Two adjustments keep the score meaningful on real fleets:
+Three adjustments keep the score meaningful on real fleets:
 
 - **Same-cluster downgrade** — infrastructure sharing (MX, DOM structure, CSS,
   favicon) between domains in the same cluster is expected, so it drops in
   severity. Cross-cluster sharing of the same signal stays at full weight.
 - **Commodity discounting** — signals shared by "any Cloudflare + Astro site"
   (nameservers, popular webfonts, generic headers) are weighted low, so
-  unrelated brands on the same stack don't read as linked.
+  unrelated brands on the same stack don't read as linked. Scripts the host
+  injects (`/cdn-cgi/…`, `/_vercel/insights/…`, `/.netlify/…`) count as commodity.
+- **Clean↔adult raise** — a finding that links a site of an `adult*` cluster with
+  a site outside one goes up one severity step (`raiseCleanAdult` in `matrix.ts`).
+  A site in no cluster counts as clean.
+
+Before the matrix is built, `collapseRedirectAliases` (`commands/correlate.ts`) folds
+a host that redirects to another scanned host, or names it as its canonical. Two hosts
+in different clusters or with different adult verdicts are not folded.
 
 The isolation score normalizes pairwise penalties by `ceil(C(n,2)/3)` so a large
 fleet doesn't auto-zero from expected overlap, while fleet-wide penalties apply

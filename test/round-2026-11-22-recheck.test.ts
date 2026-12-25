@@ -171,8 +171,9 @@ test('check --only html keeps the root status for the gate without changing the 
     const r = await runCommand(() => cmdCheck(s.target, cfg(), { only: 'html', 'min-score': '0', format: 'json' }));
     const j = JSON.parse(r.out);
     assert.equal(j.scanResult.http.statusCode, 200);
-    // the 0.6.0 result for this page: the nine HTML checks, no HTTPS check (http was not selected)
-    assert.equal(j.scanResult.seo.evaluated, 9);
+    // the nine HTML checks less Hreflang (not applicable: a single-language page), no HTTPS check (http was not selected)
+    assert.equal(j.scanResult.seo.evaluated, 8);
+    assert.deepEqual(j.scanResult.seo.skipped, ['Hreflang']);
     assert.ok(!j.scanResult.seo.checks.some((c: { name: string }) => c.name === 'HTTPS'));
   } finally { await s.close(); }
 });

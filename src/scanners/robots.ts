@@ -1,6 +1,7 @@
 import { origin, shortHash } from '../utils.js';
 import type { RobotsResult, ScanningConfig, RobotsTxtSummary, SecurityTxtSummary, HumansTxtSummary } from '../types.js';
 import { readCapped } from '../fetch-guard.js';
+import { robotsClosedAgents } from '../robots-rules.js';
 import { asHttpTimeout, httpFallbackCap } from './http.js';
 
 const AFFILIATE_REDIRECT_PATHS = ['/go/', '/out/', '/redirect/', '/aff/', '/refer/'];
@@ -192,38 +193,20 @@ export async function scanRobotsDetailed(domain: string, config: ScanningConfig)
   return { result, robotsTxt, sitemap, securityTxt };
 }
 
-/** Key facts of a robots.txt: which agents are fully blocked, what paths are disallowed. */
+/** Key facts of a robots.txt: which agents are fully blocked (`robotsClosedAgents`, the matcher of every robots verdict), what paths are disallowed. */
 export function summarizeRobotsTxt(text: string): RobotsTxtSummary {
-  const blockedAgents: string[] = [];
+  const { agents: blockedAgents, mostlyClosed } = robotsClosedAgents(text);
   const disallowPaths = new Set<string>();
   let agentCount = 0;
-  let currentAgents: string[] = [];
-  let sawDirective = false;
 
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, '').trim();
-    if (!line) continue;
-    const m = /^([A-Za-z-]+)\s*:\s*(.*)$/.exec(line);
+  for (const rawLine of text.split(/\r\n|\r|\n/)) {
+    const m = /^([A-Za-z-]+)\s*:\s*(.*)$/.exec(rawLine.replace(/#.*$/, '').trim());
     if (!m) continue;
     const key = m[1].toLowerCase();
     const value = m[2].trim();
-    if (key === 'user-agent') {
-      // Consecutive User-agent lines share one group; a new one after
-      // directives starts a fresh group.
-      if (sawDirective) { currentAgents = []; sawDirective = false; }
-      currentAgents.push(value);
-      agentCount++;
-    } else if (key === 'disallow') {
-      sawDirective = true;
-      // `/*`, `*` and `*$` match every path, as `/` does.
-      if (value === '/' || /^\/?\*+\$?$/.test(value)) {
-        for (const a of currentAgents) if (!blockedAgents.includes(a)) blockedAgents.push(a);
-      } else if (value) {
-        disallowPaths.add(value);
-      }
-    } else if (key === 'allow' || key === 'crawl-delay') {
-      sawDirective = true;
-    }
+    if (key === 'user-agent') agentCount++;
+    // `/*`, `*` and `*$` match every path, as `/` does: a path of its own only where the root stays open.
+    else if (key === 'disallow' && value && (mostlyClosed || !/^(?:\/|\/?\*+\$?)$/.test(value))) disallowPaths.add(value);
   }
 
   return {

@@ -48,7 +48,7 @@ function full(): Loose {
       ogTags: {}, twitterCards: { 'twitter:site': '@site' }, canonicalUrl: `https://${D}/`,
       scriptSources: ['/js/app.js', 'https://cdn.example/lib.js'], stylesheetSources: [], htmlLang: 'en',
       headStructureHash: 'h1', bodyStructureHash: 'b1', inlineScriptHashes: ['i1'], inlineStyleHashes: [], comments: ['build 1041 ok'],
-      jsonLd: [{ type: 'Person', name: null, url: null, sameAs: ['https://social.example/u1'] }], formEndpoints: ['https://forms.example/f/1'], emails: [],
+      jsonLd: [{ type: 'Person', name: null, url: null, sameAs: ['https://social.example/u1'] }], jsonLdShapes: [{ type: 'Person', keyPaths: ['@type', 'address', 'sameAs'], idFragments: [], addresses: ['1 Old St, Town, XX'] }], formEndpoints: ['https://forms.example/f/1'], emails: [],
     },
     analytics: { ga4: ['G-AAAA000001'], gtm: [], adsense: [], umami: [{ websiteId: 'u-1', src: 'https://stats.example/s.js' }], facebook: [], clarity: [], plausible: ['a.example'], cloudflare: ['cf-token-1'], other: [{ name: 'Stripe', id: 'pk_live_1' }, { name: 'DNS:Google Search Console', id: 'tok1' }] },
     assets: { faviconHash: 'aaaaaaaaaaaa', faviconUrl: `https://${D}/favicon.svg`, cssHashes: [{ url: '/c.css', hash: 'c1' }], jsHashes: [{ url: '/js/app.js', hash: 'j1' }], fontFamilies: ['Inter'], fontSources: ['/fonts/inter.woff2'], imageCount: 1, ogImages: [`https://${D}/og/home.png`] },
@@ -255,6 +255,7 @@ test('every scanner field src/correlation/matrix.ts reads is diffed, or is liste
     'html.comments': (s) => { s.html.comments = ['other note']; },
     'html.formEndpoints': (s) => { s.html.formEndpoints = []; },
     'html.jsonLd': (s) => { s.html.jsonLd = []; },
+    'html.jsonLdShapes': (s) => { s.html.jsonLdShapes[0].addresses = ['2 New St, Town, XX']; },
     'html.metaGenerator': (s) => { s.html.metaGenerator = null; },
     'html.twitterCards': (s) => { s.html.twitterCards = {}; },
     'http.headers': (s) => { s.http.headers['permissions-policy'] = 'camera=()'; },
@@ -264,6 +265,7 @@ test('every scanner field src/correlation/matrix.ts reads is diffed, or is liste
     'robots.adsTxtPubIds': (s) => { s.robots.adsTxtPubIds = []; },
     'robots.affiliateRedirectPaths': (s) => { s.robots.affiliateRedirectPaths = []; },
     'robots.robotsTxtHash': (s) => { s.robots.robotsTxtHash = 'r2'; },
+    'robots.securityTxt': (s) => { s.robots.securityTxt = s.robots.securityTxt ? null : 'Contact: mailto:x@a.example'; },
     'robots.sitemapUrls': (s) => { s.robots.sitemapUrls = []; },
     'security.formProviders': (s) => { s.security.formProviders = []; },
     'security.reportEndpoints': (s) => { s.security.reportEndpoints = []; },
@@ -359,10 +361,10 @@ test('peep diff refuses a JSON file that is no peep output with a usage error na
     assert.match((r.thrown as Error).message, /b\.json: not a peep JSON file/);
     assert.doesNotMatch(r.out, /New domain: undefined/);
   }
-  // Unreadable input keeps exit 1 (owner call, unchanged).
+  // Broken JSON is a usage error too (owner call of 2026-12-25; exit 1 before 0.9.0).
   const broken = await runDiff(full(), '{"domain": "a.exam');
-  assert.equal(broken.code, 1);
-  assert.match(broken.err, /Failed to read .*b\.json/);
+  assert.ok(broken.thrown instanceof UsageError);
+  assert.match((broken.thrown as Error).message, /b\.json is not a JSON file: /);
 });
 
 test('peep diff reads every shape peep writes, check -j included', async () => {
