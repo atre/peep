@@ -215,7 +215,8 @@ export function summarizeRobotsTxt(text: string): RobotsTxtSummary {
       agentCount++;
     } else if (key === 'disallow') {
       sawDirective = true;
-      if (value === '/') {
+      // `/*`, `*` and `*$` match every path, as `/` does.
+      if (value === '/' || /^\/?\*+\$?$/.test(value)) {
         for (const a of currentAgents) if (!blockedAgents.includes(a)) blockedAgents.push(a);
       } else if (value) {
         disallowPaths.add(value);
@@ -251,7 +252,7 @@ export function summarizeSecurityTxt(text: string): SecurityTxtSummary {
   }
   let expiresInDays: number | null = null;
   if (expires) {
-    const t = Date.parse(expires);
+    const t = parseRfc3339(expires);
     if (!Number.isNaN(t)) expiresInDays = Math.floor((t - Date.now()) / 86_400_000);
   }
   return {
@@ -261,6 +262,14 @@ export function summarizeSecurityTxt(text: string): SecurityTxtSummary {
     policy,
     hasSignature: /-----BEGIN PGP SIGNED MESSAGE-----/.test(text),
   };
+}
+
+/** Epoch ms of an RFC 3339 date-time (what RFC 9116 requires of `Expires`);
+ *  NaN for anything else: a bare year or date, no zone, a day that does not exist. */
+function parseRfc3339(value: string): number {
+  const m = /^(\d{4})-(\d\d)-(\d\d)T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/i.exec(value);
+  if (!m || Number(m[3]) > new Date(Date.UTC(Number(m[1]), Number(m[2]), 0)).getUTCDate()) return NaN;
+  return Date.parse(value.toUpperCase());
 }
 
 /** Key facts of a humans.txt: line count plus the first Contact:/team-lead value. */

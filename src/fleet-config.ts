@@ -41,15 +41,20 @@ function parseInlineList(raw: string): string[] {
  *
  * `unknownKeys` lists every top-level key outside the four known ones, once
  * each, in file order — their values are ignored and never leak into a list.
+ * `problems` (absent when there is none) lists the lines outside the subset, as
+ * `line <n>: …`. Indented lines and `- item` lines of an unknown key are not
+ * problems: the key itself is already reported.
  */
-export function readFleetYaml(text: string): { file: FleetFile; unknownKeys: string[] } {
+export function readFleetYaml(text: string): { file: FleetFile; unknownKeys: string[]; problems?: string[] } {
   const file: FleetFile = { domains: [], pages: [], locales: [], viewports: [] };
   const unknownKeys: string[] = [];
+  const problems: string[] = [];
   let currentKey: keyof FleetFile | null = null;
+  let inUnknownKey = false;
 
-  for (const rawLine of text.split('\n')) {
+  for (const [index, rawLine] of text.replace(/^\uFEFF/, '').split('\n').entries()) {
     const line = rawLine.replace(/\r$/, '').replace(/#.*$/, '');
-    if (!line.trim()) continue;
+    if (!line.trim() || /^(---|\.\.\.)\s*$/.test(line)) continue;
 
     const blockItem = /^\s*-\s*(.+)$/.exec(line);
     if (blockItem && currentKey) {
@@ -58,9 +63,21 @@ export function readFleetYaml(text: string): { file: FleetFile; unknownKeys: str
     }
 
     const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
-    if (!kv) continue;
+    if (!kv) {
+      const emptyItem = currentKey !== null && line.trim() === '-';
+      const ofUnknownKey = inUnknownKey && /^(\s|-)/.test(line);
+      if (!emptyItem && !ofUnknownKey) {
+        const shown = line.trim();
+        problems.push(`line ${index + 1}: cannot read "${shown.length > 40 ? `${shown.slice(0, 40)}…` : shown}"`);
+      }
+      continue;
+    }
     const [, key, rest] = kv;
-    if (!FLEET_KEYS.has(key)) {
+    if (rest.trim().startsWith('[') && !rest.trim().endsWith(']')) {
+      problems.push(`line ${index + 1}: unclosed inline list of "${key}"`);
+    }
+    inUnknownKey = !FLEET_KEYS.has(key);
+    if (inUnknownKey) {
       currentKey = null;
       if (!unknownKeys.includes(key)) unknownKeys.push(key);
       continue;
@@ -80,7 +97,7 @@ export function readFleetYaml(text: string): { file: FleetFile; unknownKeys: str
     }
   }
 
-  return { file, unknownKeys };
+  return { file, unknownKeys, ...(problems.length > 0 ? { problems } : {}) };
 }
 
 /** The four lists of a fleet.yaml text — see readFleetYaml for the accepted subset. */
@@ -104,7 +121,8 @@ export function loadFleetFile(path?: string): FleetFile | null {
     console.error(`Warning: cannot read ${label}: ${(e as Error).message}`);
     return null;
   }
-  const { file, unknownKeys } = readFleetYaml(text);
+  const { file, unknownKeys, problems = [] } = readFleetYaml(text);
+  for (const problem of problems) console.error(`Warning: ${label} ${problem}`);
   if (unknownKeys.length > 0) {
     console.error(`Warning: unknown key(s) in ${label}: ${unknownKeys.join(', ')} — ${KNOWN_KEYS_TEXT}`);
   }
@@ -112,8 +130,8 @@ export function loadFleetFile(path?: string): FleetFile | null {
 }
 
 /**
- * An explicit `--fleet <path>` must exist, be readable and name at least one
- * domain — the rule looksy applies to the same file. Without this a typo in
+ * An explicit `--fleet <path>` must exist, be readable, name at least one
+ * domain (the rule looksy applies to the same file) and hold no unreadable line. Without this a typo in
  * the path or in the `domains:` key leaves the run on its positional domains
  * (or on "No domains specified") with no word about the fleet file. The
  * implicit `./fleet.yaml` is not checked here: it is optional.
@@ -128,11 +146,12 @@ export function requireFleetFile(path: string | boolean): void {
   } catch (e) {
     throw new UsageError(`--fleet: cannot read ${path}: ${(e as Error).message}`);
   }
-  const { file, unknownKeys } = readFleetYaml(text);
+  const { file, unknownKeys, problems = [] } = readFleetYaml(text);
   if (file.domains.length === 0) {
     const hint = unknownKeys.length > 0 ? ` (unknown key(s): ${unknownKeys.join(', ')} — ${KNOWN_KEYS_TEXT})` : '';
     throw new UsageError(`--fleet: ${path} has no domains${hint}`);
   }
+  if (problems.length > 0) throw new UsageError(`--fleet: ${path} ${problems.join('; ')}`);
 }
 
 /** Commands that read `--pages`: scan / check / fleet / report directly, correlate through fleet. */

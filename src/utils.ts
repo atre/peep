@@ -549,7 +549,7 @@ export function classifyCheckFailure(failure: string): { route: string | null; n
   m = failure.match(/^SEO score \d+\/100 on (\S+) is below --min-seo/);
   if (m) return { route: m[1], name: 'SEO score below --min-seo' };
 
-  m = failure.match(/^Route (\S+) (?:returned HTTP \d+|unreachable)$/);
+  m = failure.match(/^Route (\S+) (?:returned HTTP \d+|unreachable)(?: \(redirects to .*\))?$/);
   if (m) return { route: m[1], name: 'Route unreachable' };
 
   m = failure.match(/^Route (\S+) is NOINDEX/);
@@ -576,6 +576,20 @@ export function isLocalTarget(domain: string, scheme?: 'http' | 'https'): boolea
   let h: string;
   try { h = new URL(`http://${domain}`).hostname.replace(/^\[|\]$/g, '').toLowerCase(); } catch { return false; }
   return isIP(h) !== 0 || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local');
+}
+
+/** True for a `--pages` audit of the root page itself, however it was spelled: `/`,
+ *  or any route that resolves to `/` (no query) on the scanned origin. The root is
+ *  judged from the root scan, so such an audit is not a second target. */
+export function isRootAudit(page: { route: string; url: string }, siteUrl: string): boolean {
+  if (page.route === '/') return true;
+  try {
+    const p = new URL(page.url);
+    const s = new URL(siteUrl);
+    return p.protocol === s.protocol && p.host === s.host && p.pathname === '/' && p.search === '';
+  } catch {
+    return false;
+  }
 }
 
 /** Swap scheme and host of a URL for the scan target, keeping path + query. */

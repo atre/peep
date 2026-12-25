@@ -3,7 +3,7 @@ import { scanDns } from './dns.js';
 import { scanHttp, buildRequestHeaders, HttpTimeoutError } from './http.js';
 import { scanTls } from './tls.js';
 import { scanWhois } from './whois.js';
-import { scanHtml } from './html.js';
+import { scanHtml, extractTags, hasRel } from './html.js';
 import { scanAnalytics, mergeAnalytics } from './analytics.js';
 import { scanAssets } from './assets.js';
 import { scanRobotsDetailed } from './robots.js';
@@ -53,9 +53,13 @@ export const DERIVED_SCANNERS: Record<string, readonly string[]> = {
 /** Every name that --only accepts: real scanners plus derived scores. */
 export const SELECTABLE_SCANNERS: string[] = [...KNOWN_SCANNERS, ...Object.keys(DERIVED_SCANNERS)];
 
+/** `noindex`, or `none` (= noindex, nofollow) as a directive of its own, also
+ *  behind a user-agent prefix (`googlebot: none`). The value of a `max-*`
+ *  directive (`max-image-preview:none`) is not one. */
 function containsNoindex(value: string | null | undefined): boolean {
   if (!value) return false;
-  return /noindex/i.test(value);
+  return /noindex/i.test(value)
+    || value.split(',').some((d) => /^\s*(?:(?!max-)[\w-]+\s*:\s*)?none\s*$/i.test(d));
 }
 
 /** Hostname of an absolute URL; undefined for a relative, missing or unparsable one. */
@@ -244,7 +248,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
     }
 
     if (should('assets') && !opts.skipAssets) {
-      try { result.assets = await scanAssets(domain, htmlBody, opts.config); }
+      try { result.assets = await scanAssets(domain, htmlBody, opts.config, finalUrl ?? undefined); }
       catch (e) { result.errors.push({ scanner: 'assets', error: (e as Error).message }); }
     }
 
@@ -281,7 +285,7 @@ export async function scanDomain(domain: string, opts: ScanOptions): Promise<Sca
   // SEO scoring (uses html + robots results, no extra network requests)
   if (result.html || result.robots) {
     try {
-      const hasHreflang = htmlBody ? /<link[^>]+hreflang\s*=/i.test(htmlBody) : false;
+      const hasHreflang = htmlBody ? hasHreflangLink(htmlBody) : false;
       result.seo = scanSeo({
         html: result.html,
         robots: result.robots,
@@ -411,15 +415,17 @@ export function resolvePageUrl(domain: string, route: string, scheme?: 'https' |
 /** Extract <link rel="alternate" hreflang="…" href="…"> pairs from page HTML. */
 export function extractHreflang(html: string): HreflangAlternate[] {
   const out: HreflangAlternate[] = [];
-  const linkRe = /<link\b[^>]*\brel=['"]alternate['"][^>]*>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = linkRe.exec(html)) !== null) {
-    const tag = m[0];
-    const lang = /\bhreflang=['"]([^'"]+)['"]/i.exec(tag)?.[1];
-    const href = /\bhref=['"]([^'"]+)['"]/i.exec(tag)?.[1];
-    if (lang && href) out.push({ lang, href });
+  for (const attrs of extractTags(html, 'link')) {
+    const lang = attrs.get('hreflang');
+    const href = attrs.get('href');
+    if (hasRel(attrs, 'alternate') && lang && href) out.push({ lang, href });
   }
   return out;
+}
+
+/** Any live `<link>` with an hreflang attribute, `rel="alternate"` or not. */
+function hasHreflangLink(html: string): boolean {
+  return extractTags(html, 'link').some((attrs) => attrs.has('hreflang'));
 }
 
 const PAGE_AUDIT_CONCURRENCY = 8;
@@ -514,7 +520,7 @@ async function auditPages(
     const seo = scanSeo({
       html: f.pageHtml,
       robots,
-      hasHreflang: /<link[^>]+hreflang\s*=/i.test(f.html),
+      hasHreflang: hasHreflangLink(f.html),
       hreflang: audit.hreflang,
       hreflangOneWay: oneWay,
       pageUrl: f.finalUrl,

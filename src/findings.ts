@@ -1,5 +1,5 @@
 import type { ScanResult, Finding, HttpHop } from './types.js';
-import { emailAuthChecks, isExplicitHttpTarget, hasNoRegistrableDomain, classifyCheckFailure } from './utils.js';
+import { emailAuthChecks, isExplicitHttpTarget, hasNoRegistrableDomain, classifyCheckFailure, isRootAudit } from './utils.js';
 
 function slug(name: string): string {
   return name
@@ -247,8 +247,8 @@ export function toFindings(result: ScanResult): Finding[] {
 
   for (const p of gate ? [] : (result.pageAudits ?? [])) {
     if (!p.ok) continue;
-    // A "/" in --pages repeats the root: its checks are listed above without the @route suffix.
-    if (p.route === '/' && result.seo) continue;
+    // The root in --pages ("/" or its full URL) repeats the root: its checks are listed above without the @route suffix.
+    if (result.seo && isRootAudit(p, result.url)) continue;
     for (const ch of p.seoIssues ?? []) {
       const severity = seoSeverityFor(ch.name, ch.rating);
       if (!severity) continue;

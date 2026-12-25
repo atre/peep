@@ -19,6 +19,7 @@ import {
   isExplicitHttpTarget,
   hasNoRegistrableDomain,
   routeMatchesGlob,
+  isRootAudit,
 } from '../utils.js';
 import { SEO_CHECK_NAMES } from '../scanners/seo.js';
 import { seoHeadline } from './scan.js';
@@ -166,6 +167,8 @@ export function evaluateCheck(
   // or for Googlebot de-indexes the site as surely as a noindex, and the same
   // pre-launch declaration turns it into a note. Judged when the robots scanner ran.
   const robotsBlock = authGate ? null : robotsBlockedAgent(scanResult);
+  // The block is one fact: when it fails here, `--require-seo robots.txt` does not fail on it again.
+  const robotsBlockFailed = robotsBlock !== null && !opts.expectNoindex;
   if (robotsBlock) {
     if (opts.expectNoindex) notes.push(`robots.txt blocks ${robotsBlock} (declared pre-launch)`);
     else failures.push(`robots.txt blocks ${robotsBlock} (Disallow: /) — remove the rule before deploying`);
@@ -226,6 +229,7 @@ export function evaluateCheck(
       if (needsHtmlSide) notes.push('SEO gates other than robots.txt/Sitemap not evaluated (html excluded by --only)');
       for (const name of ['robots.txt', 'Sitemap']) {
         if (!required.includes(name.toLowerCase())) continue;
+        if (name === 'robots.txt' && robotsBlockFailed) continue;
         const ch = scanResult.seo?.checks.find((x) => x.name === name);
         if (!ch) failures.push(`SEO check "${name}" not passing on / — not evaluated (fetch failed), required by --require-seo`);
         else if (ch.rating !== 'good') failures.push(`SEO check "${name}" not passing on / — ${ch.detail}`);
@@ -247,7 +251,7 @@ export function evaluateCheck(
       }
       for (const p of scanResult.pageAudits ?? []) {
         // The root page is the first target already: a "/" in --pages is not a second one.
-        if (p.ok && !(p.route === '/' && scanResult.seo)) targets.push({ label: p.route, score: p.seoScore, failing: p.seoIssues ?? [], noindex: p.isNoindex });
+        if (p.ok && !(scanResult.seo && isRootAudit(p, scanResult.url))) targets.push({ label: p.route, score: p.seoScore, failing: p.seoIssues ?? [], noindex: p.isNoindex });
       }
       for (const t of targets) {
         const unjudged = t.noindex ? NOINDEX_SKIPPED_SEO_CHECKS.filter((n) => required.includes(n.toLowerCase())) : [];
@@ -262,7 +266,7 @@ export function evaluateCheck(
           );
         }
         for (const f of failing) {
-          if (required.includes(f.name.toLowerCase())) {
+          if (required.includes(f.name.toLowerCase()) && !(f.name === 'robots.txt' && robotsBlockFailed)) {
             failures.push(`SEO check "${f.name}" not passing on ${t.label} — ${f.detail}`);
           }
         }
@@ -295,10 +299,10 @@ export function evaluateCheck(
   // every route was redirected to the same login page.
   for (const p of authGate ? [] : (scanResult.pageAudits ?? [])) {
     // The root's status and noindex are checks 0 and 2 whenever the root was fetched.
-    if (p.route === '/' && scanResult.http) continue;
+    if (scanResult.http && isRootAudit(p, scanResult.url)) continue;
     if (!p.ok) {
       failures.push(
-        `Route ${p.route} ${p.statusCode ? `returned HTTP ${p.statusCode}` : 'unreachable'}`,
+        `Route ${p.route} ${p.statusCode ? `returned HTTP ${p.statusCode}` : 'unreachable'}${routeHop(p)}`,
       );
     } else if (p.isNoindex && (opts.expectNoindexRoutes ?? []).some((g) => routeMatchesGlob(p.route, g))) {
       notes.push(`${p.route}: noindex (expected by --expect-noindex)`);
@@ -453,14 +457,15 @@ export function buildCheckGateOptions(flags: Record<string, string | boolean>): 
 const HINT_FLAGS = [
   'cluster', 'min-score', 'require-security-txt', 'expect', 'prelaunch', 'allow-noindex', 'stage',
   'expect-noindex', 'only', 'min-seo', 'require-seo', 'require-email-auth', 'expect-hreflang',
-  'pages', 'pages-limit',
+  'pages', 'pages-limit', 'host', 'dns',
 ] as const;
 
 /**
  * The gate flags of this run as a command-line fragment, for the `hint` of a
  * `check:` finding: `peep check <target> <these flags>` reproduces the verdict.
- * Flags that shape the scan from the machine it ran on (--config, --fleet, --dns,
- * --host) and output flags are left out. A value with a character outside
+ * --host and --dns are carried too: they change which server answers, so a hint
+ * without them can pass where the run failed. Flags that hold a local file path
+ * (--config, --fleet) and output flags are left out. A value with a character outside
  * `A-Za-z0-9_./:@,=-` is double-quoted.
  */
 export function gateHintFlags(flags: Record<string, string | boolean>): string {

@@ -233,7 +233,8 @@ test('robots.txt: check --require-seo "robots.txt" fails on a robots.txt that bl
   try {
     const gate = await runCommand(() => cmdCheck(s.target, cfg(), { 'min-score': '0', 'require-seo': 'robots.txt' }));
     assert.equal(gate.code, 1, gate.out);
-    assert.match(gate.out, /SEO check "robots\.txt" not passing on \/ — robots\.txt blocks all crawlers/);
+    assert.match(gate.out, /✗ robots\.txt blocks all crawlers \(Disallow: \/\)/);
+    assert.doesNotMatch(gate.out, /SEO check "robots\.txt"/, 'one fact, one failure');
   } finally { await s.close(); }
 });
 

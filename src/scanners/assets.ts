@@ -1,4 +1,4 @@
-import { shortHash } from '../utils.js';
+import { shortHash, isLocalTarget } from '../utils.js';
 import { isFetchAllowed, readCapped, readCappedBuffer } from '../fetch-guard.js';
 import type { AssetResult, ScanningConfig } from '../types.js';
 
@@ -13,9 +13,10 @@ async function guardedFetch(
   url: string,
   targetHost: string,
   config: ScanningConfig,
+  alsoTrusted?: string,
 ): Promise<Response | null> {
   const verdict = await isFetchAllowed(url, targetHost);
-  if (!verdict.allowed) return null;
+  if (!verdict.allowed && !(alsoTrusted && (await isFetchAllowed(url, alsoTrusted)).allowed)) return null;
   return fetch(url, {
     signal: AbortSignal.timeout(config.timeout),
     headers: { 'User-Agent': config.userAgent },
@@ -36,7 +37,10 @@ export function isImageBody(buf: Buffer, contentType: string | null): boolean {
   return /^\s*(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(buf.subarray(0, 512).toString('utf8'));
 }
 
-export async function scanAssets(domain: string, html: string, config: ScanningConfig): Promise<AssetResult> {
+export async function scanAssets(domain: string, html: string, config: ScanningConfig, finalUrl?: string): Promise<AssetResult> {
+  // Relative hrefs resolve against the page that was served, not the scanned
+  // host. Undefined without a redirect: the URLs then stay as they were.
+  const base = redirectBase(finalUrl, domain, config.scheme);
   const result: AssetResult = {
     faviconHash: null,
     faviconUrl: null,
@@ -52,9 +56,9 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
   // faviconUrl is only recorded when the file actually exists — the implicit
   // /favicon.ico fallback used to be reported as the favicon even on a 404.
   const declaredFavicon = extractFaviconUrl(html);
-  const faviconUrl = resolveUrl(domain, declaredFavicon ?? '/favicon.ico', config.scheme);
+  const faviconUrl = resolveUrl(domain, declaredFavicon ?? '/favicon.ico', config.scheme, base);
   try {
-    const resp = await guardedFetch(faviconUrl, domain, config);
+    const resp = await guardedFetch(faviconUrl, domain, config, finalHostTrust(domain, base, config.scheme));
     if (resp?.ok) {
       const buf = await readCappedBuffer(resp, MAX_ASSET_BYTES);
       result.faviconUrl = faviconUrl;
@@ -70,7 +74,7 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
 
   // External CSS files — always fetch content for font extraction; hash content or URL per config
   const cssUrls = extractAll(html, /<link[^>]+href=['"]([^'"]+\.css[^'"]*)['"]/gi);
-  const cssContents = await fetchCssContents(cssUrls, domain, config);
+  const cssContents = await fetchCssContents(cssUrls, domain, config, base);
   const allCssContent = cssContents.map((c) => c.content).join('\n');
   result.cssHashes = cssContents.map((c) => (
     config.hashContent && c.content
@@ -80,8 +84,10 @@ export async function scanAssets(domain: string, html: string, config: ScanningC
 
   // External JS files
   const jsUrls = extractAll(html, /<script[^>]+src=['"]([^'"]+\.js[^'"]*)['"]/gi);
+  // Scripts the page loads whose URL has no `.js` (a tag loader, a vendor endpoint): listed, not hashed.
+  result.unnamedScriptCount = Math.max(0, extractAll(html, /<script[^>]+src=['"]([^'"]+)['"]/gi).length - jsUrls.length);
   if (config.hashContent) {
-    result.jsHashes = await hashFileContents(jsUrls, domain, config);
+    result.jsHashes = await hashFileContents(jsUrls, domain, config, base);
   } else {
     result.jsHashes = jsUrls.map((url) => ({ url, hash: shortHash(url), hashOf: 'url' as const }));
   }
@@ -137,10 +143,31 @@ function extractFaviconUrl(html: string): string | null {
   return match?.[1] ?? null;
 }
 
-function resolveUrl(domain: string, href: string, scheme?: 'https' | 'http'): string {
+/** The host a redirect ended on, trusted like the target itself — only for a local
+ *  target (loopback, LAN, explicit http): the page was already fetched from that host,
+ *  and a public site must not steer asset fetches at a private address. */
+function finalHostTrust(domain: string, base: string | undefined, scheme?: 'https' | 'http'): string | undefined {
+  if (!base || !isLocalTarget(domain, scheme)) return undefined;
+  try { return new URL(base).host; } catch { return undefined; }
+}
+
+/** `finalUrl` when it is another page than the requested root, else undefined. */
+function redirectBase(finalUrl: string | undefined, domain: string, scheme?: 'https' | 'http'): string | undefined {
+  if (!finalUrl) return undefined;
+  try {
+    return new URL(finalUrl).href === new URL(`${scheme ?? 'https'}://${domain}/`).href ? undefined : finalUrl;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveUrl(domain: string, href: string, scheme?: 'https' | 'http', finalUrl?: string): string {
   const base = scheme ?? 'https';
   let url: string;
   if (href.startsWith('http://') || href.startsWith('https://')) url = href;
+  else if (finalUrl) {
+    try { url = new URL(href, finalUrl).href; } catch { url = ''; }
+  }
   else if (href.startsWith('//')) url = `${base}:${href}`;
   else url = `${base}://${domain}${href.startsWith('/') ? '' : '/'}${href}`;
   // Blocks non-HTTP schemes (javascript:, data:, file:, …). Private-address
@@ -154,11 +181,12 @@ async function hashFileContents(
   urls: string[],
   domain: string,
   config: ScanningConfig,
+  base?: string,
 ): Promise<Array<{ url: string; hash: string; hashOf?: 'url' }>> {
   return Promise.all(urls.map(async (href) => {
-    const url = resolveUrl(domain, href, config.scheme);
+    const url = resolveUrl(domain, href, config.scheme, base);
     try {
-      const resp = await guardedFetch(url, domain, config);
+      const resp = await guardedFetch(url, domain, config, finalHostTrust(domain, base, config.scheme));
       if (resp?.ok) {
         const text = await readCapped(resp, MAX_ASSET_BYTES);
         return { url: href, hash: shortHash(text) };
@@ -174,12 +202,13 @@ async function fetchCssContents(
   cssUrls: string[],
   domain: string,
   config: ScanningConfig,
+  base?: string,
 ): Promise<Array<{ url: string; content: string }>> {
   if (cssUrls.length === 0) return [];
   return Promise.all(cssUrls.map(async (href) => {
-    const url = resolveUrl(domain, href, config.scheme);
+    const url = resolveUrl(domain, href, config.scheme, base);
     try {
-      const resp = await guardedFetch(url, domain, config);
+      const resp = await guardedFetch(url, domain, config, finalHostTrust(domain, base, config.scheme));
       return { url: href, content: resp?.ok ? await readCapped(resp, MAX_ASSET_BYTES) : '' };
     } catch {
       return { url: href, content: '' };

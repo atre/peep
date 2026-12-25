@@ -16,6 +16,11 @@
 - The Meta Description length is counted in characters (code points), so an emoji counts once.
 - `--pages all`: when the routes came from a sitemap that the robots scanner could not verify (named on another host, as on a preview), the Sitemap row says `present` and names the URL that was read: `Sitemap: present — <named URL> (read for --pages all: <fetched URL>)`.
 - JSON, additive (each present only in the case named): `html.canonicalUrls` (two or more different canonicals), `html.jsonLdErrors` (blocks that do not parse), `pageAudits[].notAudited` (media type of a route that is not an HTML page; its `seoScore` is `null`, `seoIssues` empty), `robots.sitemapReadUrl` (the sitemap `--pages all` read). `html.metaRobots` now holds every robots / googlebot meta joined with `, `. `robots.sitemapState` is `present` after `--pages all` read a sitemap that was `unverified`.
+- The canonical, the hreflang alternates and the robots / googlebot metas are read in any valid spelling: attributes in any order, unquoted values, a space before `/>`, a line break before `>`. Markup inside an HTML comment or a script is not read as live (a commented-out canonical no longer counts as a second one, a commented-out noindex no longer blocks the page).
+- `content="none"` in a robots meta or an `X-Robots-Tag` header counts as noindex.
+- An hreflang self-reference on another host fails the Hreflang check (was: the path alone was compared).
+- `Disallow: /*` (also `*`, `/**`, `/*$`) for `*` or Googlebot blocks all crawlers, as `Disallow: /` does.
+- A security.txt `Expires` must be an RFC 3339 date-time; `Expires: 2030` counts as not valid.
 
 ### Check gate
 
@@ -24,12 +29,15 @@
 - **Breaking for gates:** `--require-security-txt` fails a security.txt that has no `Contact`, or whose `Expires` is missing, is not a date, or lies in the past (RFC 9116 requires both fields): `security.txt invalid — expired 2520 days ago; required by --require-security-txt (RFC 9116)`, finding `check:<domain>/security-txt-invalid`. Presence alone passed before.
 - A `/` in `--pages` is judged once, as the root: `check --pages "/,/404" --min-seo 99` lists the root's failure one time (was: twice, with the same finding id twice). A route given twice is audited once.
 - `findings[]` ids are unique within one result: the same gate failure twice is one finding, and a `/` page audit adds no `seo:<domain>/<check>@/` twin of the root's `seo:<domain>/<check>`.
-- The `hint` of a `check:` finding carries the gate flags of the run and `--pages`, so running it reproduces the verdict: `peep check example.com --min-seo 99 --pages /,/404` (was: the bare `peep check example.com`, which passes). Flags that hold machine-local values (`--config`, `--fleet`, `--dns`, `--host`) are left out.
+- The `hint` of a `check:` finding carries the gate flags of the run and `--pages`, so running it reproduces the verdict: `peep check example.com --min-seo 99 --pages /,/404` (was: the bare `peep check example.com`, which passes). `--host` and `--dns` are carried too, since they change which server answers. Flags that hold a local file path (`--config`, `--fleet`) are left out.
 - `check` notes name what a gate did not judge: `/404: Meta Description, Canonical URL, Structured Data not evaluated (noindex)` when `--require-seo` names checks that a noindex page skips; the `<route>: Hreflang exempt (--expect-hreflang)` note now prints without `--min-seo` / `--require-seo` too.
 - A noindex route that redirected says where: `Route /404.html is NOINDEX (redirects to /404, 308) — remove noindex before deploying`.
 - `peep fleet` ends its gate summary with one verdict line when no gate failed: `deploy gates: N site(s), all pass` (also under `--brief`, where a clean run printed nothing). Under `--only` it says `deploy gates: N site(s), no failure — only <list> scanned, other gates not evaluated`. The line is on stderr with the rest of the `fleet` text; `correlate` shows it too, because it scans through `fleet`.
 - `fleet -v`: the per-domain gate detail folds a redirect alias like the rollup does. An alias lists only the failures its site does not list, labelled `→ <site> (same site; shared failures are listed there)`, and is left out when none remain.
 - The HSTS redirect-hop finding: a target written with a trailing dot (`www.example.dev.`) is recognised as under a preloaded TLD.
+- A robots.txt that blocks crawlers is one failure and one `check:` finding under `--require-seo "robots.txt"` (was: the block and the required check, two lines for one fact).
+- A route that redirects to an error names the hop: `Route /gone returned HTTP 404 (redirects to /missing, 302)`; the fleet rollup still counts it as `Route unreachable`.
+- A root named in `--pages` by its full URL is judged once.
 
 ### CLI strictness
 
@@ -49,6 +57,12 @@
 - Flag values are checked before anything runs: `--dns` must be an IP address (`check --dns 999.1.1.1` was exit 1 as a scanner error, `scan --dns not-an-ip` was exit 0); `--expect` accepts `noindex` only, as `--stage` accepts `pre-launch` only; `--pages-limit` must be a whole number above 0 (`abc`, `0` and `-3` silently became the default); `peep diff` with a third file is refused instead of ignoring it.
 - `--cluster` accepts a name that starts with `clean` or `adult`, or a cluster the loaded config defines. `--cluster nonsense` was judged as a clean cluster without a word.
 - Help: the `--only` entry names all five commands that read it, `report --help` lists `-v`, `check --help` lists `--skip-whois`, the `--host` entry no longer points at a section that does not exist ("see below"), and the exit-code list names the new usage errors.
+- An empty `--expect-noindex` (`""` or `=`) exits 64 again, as in 0.7.0. A list flag with no entries (`--require-seo ,`, `--pages ,`, `--expect-hreflang ,`) exits 64.
+- A single-dash token that is not a short flag (`-min-seo 100`, `-xx`) is an unknown flag, exit 64 (was: read as a domain, so a typo dropped the gate). `peep --bogus`, `help --bogus` and `version --bogus` exit 64.
+- Flag names are looked up as own keys only: `--__proto__`, `--constructor` are unknown flags.
+- `--min-score` / `--min-seo` take whole numbers in plain digits (`1e2`, `50.5`, `0x10` are refused); a `--dns` port outside 1-65535 is refused.
+- `--out` to a path that cannot be written (a directory, a read-only file, a read-only or missing parent directory) exits 64 before the first request, on `scan`, `correlate`, `report` and `classify`.
+- `-h` after a command prints that command's help, as `--help` does. A decimal `--min-score` / `--min-seo` is refused with `expected a whole number from 0 to 100`.
 
 ### Config files
 
@@ -59,6 +73,7 @@
 - `fleet.yaml` is read the way looksy reads it: quotes around a value and `#` comments are stripped, an inline list may carry a trailing comment, a scalar (`domains: a.example`) is one item, and a key given twice keeps the later value. A quoted domain used to be scanned as the literal `"a.example"` and reported as spoofable. The cases both tools must agree on are in `test/fixtures/fleet-yaml-cases.json`.
 - **Breaking for a pages-only `--fleet` file:** an explicit `--fleet <path>` that does not exist, cannot be read or names no domain is a usage error naming the file (exit 64), also when a domain is given on the command line (`--fleet: no such file: <path>`, `--fleet: <path> has no domains`). It used to be ignored. A key outside `domains`, `pages`, `locales`, `viewports` is a stderr warning (`Warning: unknown key(s) in ./fleet.yaml: domain — known: domains, pages, locales, viewports`). The implicit `./fleet.yaml` stays optional and may hold only `pages`.
 - `mapConcurrent` and `Semaphore` throw a `RangeError` for a cap below 1 (or not an integer) instead of waiting forever — the backstop behind the config check.
+- A `fleet.yaml` line the parser cannot read (an unclosed inline list, a line that is neither `key: value` nor a list item) is fatal under an explicit `--fleet`, naming file and line; for the implicit `./fleet.yaml` it is a warning.
 
 ### Diff
 
@@ -70,6 +85,7 @@
 - `peep diff` refuses a JSON file that is no peep output with a usage error (exit 64) naming the file; `{}` used to print `New domain: undefined`. An unreadable or non-JSON file still exits 1. `check -j` output is now read through its `scanResult`.
 - Correlation findings are compared only when both files carry an evaluated correlation. A scan file against a report file used to list every finding of the report as NEW; now the report says `not compared: correlation findings (absent in the first file)`. A skipped correlation counts as not evaluated.
 - **Changed output:** the summary counts an id, token or list entry that appeared or disappeared as added / removed (was: changed), so `new GTM ID` is `+1 added`. The footer names what was compared — `compared: index state, analytics ids, … — ignored 11 volatile (…)` — instead of `compared N field(s)`, a number that grew with the size of the input; `-j` gains `compared.groups` (additive) and keeps `compared.fields`. A clean diff with something left out says `No differences in the compared fields — N field(s) skipped, M not compared.`
+- A side that did not look is not a change: verification tokens are compared only when both files scanned DNS; a check that one file did not evaluate is listed as not compared, never as fixed (a root that went 200 → 500 no longer reports seven SEO fixes); scores over different check sets are not compared; an input without scan results (a `correlate -j` file) no longer reports every domain as new or removed.
 
 ### Correlation, report, classify
 
@@ -86,6 +102,7 @@
 - `classify`: once clusters are configured, a site in no cluster counts as clean, as in `correlate` — adult content there is a violation (exit 2) and the row shows `[unclustered]`. With no cluster configured the closing line is `No clusters configured — violation check not run` instead of `No cross-cluster violations detected`.
 - `classify` explains its number: `CLEAN (adult score 0, threshold 30)` (was `CLEAN (score: 0)`). It now judges by `thresholds.adultScore` from the config, like `scan`, `check`, `fleet` and `report`; it used the built-in 30 whatever the config said.
 - Behaviour change: on a two-site fleet that shares `sameAs` URLs, a form endpoint, a CSP form provider or a `twitter:site` handle the isolation score rises (one penalty instead of two or more), and `correlate` / `report` can move from exit 1 to 0 against an unchanged `correlationWarning`. A pair that shares a long CSP directive set, or a profile URL outside JSON-LD, can score lower. `peep diff` of a 0.7.0 report against a 0.8.0 report of the same two sites lists the `fleet-wide-*` findings as resolved.
+- `classify -j` rows carry `violationCheckRun: false` when no clusters are configured.
 
 ### Scanner accuracy
 
@@ -102,6 +119,10 @@
 - Under a partial `--only` the report names what it did not evaluate: `DNS verification IDs not evaluated (dns excluded by --only)` in the Analytics block, `identifiers from html, dns not evaluated (excluded by --only)` in the Security block, and `not evaluated: robots.txt, Sitemap, HTTPS` under an `SEO n/12 evaluated (partial)` headline.
 - When the scanned host redirects to another host (`www` → apex), the Security Headers and SEO blocks say `headers/SEO from final URL <url>`.
 - `--host` and `--dns` are echoed above the DNS block: `Host: <name> (--host) — sent as TLS SNI and HTTP Host; DNS records are those of <domain>` and `Resolver: <server> (--dns)`.
+- Relative assets (favicon, CSS, JS) resolve against the final URL after a redirect, not against the scanned host.
+- `scan --only assets` keeps the note about scripts without a `.js` name (`assets.unnamedScriptCount`).
+- A resolver that answers nothing (unreachable, timeout, SERVFAIL on every query) is a `dns` scanner error, `DNS lookup failed (<code>)`, not `SPF: none` / `DMARC: none`.
+- A local target that redirects to another private host name (`localhost` → `127.0.0.1`) keeps its asset hashes; a public target is still never steered at a private address.
 
 ## 0.7.0 — 2026-11-23
 

@@ -70,21 +70,29 @@ export function isValidHreflangCode(code: string): boolean {
   return /^x-default$/i.test(code) || /^[a-z]{2,3}(-[a-z]{4})?(-(?:[a-z]{2}|\d{3}))?$/i.test(code);
 }
 
-/** What is wrong with a page's hreflang set. Empty = valid. */
-export function hreflangProblems(alternates: HreflangAlternate[], pageUrl: string | undefined, oneWay: string[]): string[] {
+/** What is wrong with a page's hreflang set. Empty = valid. `expectedHost` is the
+ *  host the self-reference must be on, as for the canonical; undefined = not compared. */
+export function hreflangProblems(alternates: HreflangAlternate[], pageUrl: string | undefined, oneWay: string[], expectedHost?: string): string[] {
   const problems: string[] = [];
   const invalid = [...new Set(alternates.map((h) => h.lang).filter((l) => !isValidHreflangCode(l)))];
   if (invalid.length) problems.push(`invalid code ${invalid.join(', ')}`);
   if (!alternates.some((h) => /^x-default$/i.test(h.lang))) problems.push('no x-default');
   const self = pageUrl ? pagePathKey(pageUrl) : null;
-  if (self && !alternates.some((h) => pagePathKey(h.href, pageUrl) === self)) {
-    problems.push('no self-reference (no alternate points at this page)');
+  if (self) {
+    const samePath = alternates.filter((h) => pagePathKey(h.href, pageUrl) === self);
+    if (!samePath.length) {
+      problems.push('no self-reference (no alternate points at this page)');
+    } else if (expectedHost && samePath.every((h) => isAbsoluteUrl(h.href) && bareHost(new URL(h.href, pageUrl).hostname) !== bareHost(expectedHost))) {
+      problems.push(`no self-reference (${samePath[0]!.href} is on another host, expected ${expectedHost})`);
+    }
   }
   if (oneWay.length) problems.push(`one-way: listed by ${oneWay.join(', ')} with no link back`);
   return problems;
 }
 
 const bareHost = (h: string): string => h.toLowerCase().replace(/^www\./, '');
+/** True for a URL that names its host (with a scheme or protocol-relative). */
+const isAbsoluteUrl = (url: string): boolean => /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(url);
 
 /** Canonical against the page it sits on: another host is bad, another path a
  *  warning. Without a page URL (or with one that does not parse) it is not judged.
@@ -95,8 +103,7 @@ function judgeCanonical(canonical: string, pageUrl: string | undefined, expected
   try { page = new URL(pageUrl); } catch { return { rating: 'good', detail: canonical }; }
   let target: URL;
   try { target = new URL(canonical, page); } catch { return { rating: 'bad', detail: `${canonical} — not a valid URL` }; }
-  const absolute = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(canonical);
-  if (absolute && expectedHost && bareHost(target.hostname) !== bareHost(expectedHost)) {
+  if (isAbsoluteUrl(canonical) && expectedHost && bareHost(target.hostname) !== bareHost(expectedHost)) {
     return { rating: 'bad', detail: `${canonical} — points to another host (expected ${expectedHost})` };
   }
   const pagePath = pagePathKey(page.href) ?? '/';
@@ -291,7 +298,7 @@ export function scanSeo(input: SeoInput): SeoResult {
       const hreflangWeight = 5;
       maxPoints += hreflangWeight;
       const alternates = input.hreflang ?? [];
-      const hreflangIssues = alternates.length ? hreflangProblems(alternates, input.pageUrl, input.hreflangOneWay ?? []) : [];
+      const hreflangIssues = alternates.length ? hreflangProblems(alternates, input.pageUrl, input.hreflangOneWay ?? [], input.canonicalHost) : [];
       if (hreflangIssues.length) {
         checks.push({ name: 'Hreflang', present: true, value: `${alternates.length} alternate(s)`, rating: 'warning', detail: `hreflang (${alternates.length}): ${hreflangIssues.join('; ')}` });
       } else if (input.hasHreflang || alternates.length) {

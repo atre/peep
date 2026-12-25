@@ -13,6 +13,35 @@ function decodeHtmlEntities(str: string): string {
     .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)));
 }
 
+/** One token of a document: a comment (closed or running to the end), a
+ *  script/style element with its body, or any other tag. Quoted attribute values
+ *  may hold `>`; matching every tag keeps a `<!--` inside one from opening a comment. */
+const TOKEN_RE = /<!--(?:-?>|[\s\S]*?(?:--!?>|$))|<(script|style)(?![^\s/>])[^>]*>[\s\S]*?(?:<\/\1(?![^\s/>])[^>]*>|$)|<([a-z][^\s/<>]*)((?:=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["'])|[^=<>])*)>/gi;
+const ATTR_RE = /([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+
+/** Attributes of every live `<name …>` tag in document order: any attribute
+ *  order, quoted or unquoted values, names lower-cased, entities decoded, the
+ *  first of a repeated attribute wins. Markup inside an HTML comment or a
+ *  script/style body is not a tag. */
+export function extractTags(html: string, name: 'link' | 'meta'): Array<Map<string, string>> {
+  const out: Array<Map<string, string>> = [];
+  for (const token of html.matchAll(TOKEN_RE)) {
+    if (token[2]?.toLowerCase() !== name) continue;
+    const attrs = new Map<string, string>();
+    for (const a of (token[3] ?? '').matchAll(ATTR_RE)) {
+      const key = a[1]!.toLowerCase();
+      if (!attrs.has(key)) attrs.set(key, decodeHtmlEntities((a[2] ?? a[3] ?? a[4] ?? '').trim()));
+    }
+    out.push(attrs);
+  }
+  return out;
+}
+
+/** True when a `<link>`'s `rel`, a space-separated token list, holds `rel`. */
+export function hasRel(attrs: Map<string, string>, rel: string): boolean {
+  return (attrs.get('rel') ?? '').toLowerCase().split(/\s+/).includes(rel);
+}
+
 export function scanHtml(html: string): HtmlResult {
   const metaRobots = extractRobotsMetas(html);
   const canonicals = extractLinks(html, 'canonical');
@@ -74,15 +103,10 @@ function extractMetaTag(html: string, name: string): string | null {
  *  order, joined with ", " — a `noindex` in any one of them is in the result, so
  *  the most restrictive directive wins. Null when the page has none. */
 function extractRobotsMetas(html: string): string | null {
-  const values: string[] = [];
-  const tagRe = /<meta\b[^>]*>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(html)) !== null) {
-    const tag = m[0];
-    if (!/\bname=["'](?:robots|googlebot)["']/i.test(tag)) continue;
-    const content = /\bcontent="([^"]*)"/i.exec(tag)?.[1] ?? /\bcontent='([^']*)'/i.exec(tag)?.[1];
-    if (content?.trim()) values.push(decodeHtmlEntities(content.trim()));
-  }
+  const values = extractTags(html, 'meta')
+    .filter((attrs) => /^(?:robots|googlebot)$/i.test(attrs.get('name') ?? ''))
+    .map((attrs) => attrs.get('content') ?? '')
+    .filter(Boolean);
   return values.length ? values.join(', ') : null;
 }
 
@@ -137,16 +161,11 @@ function extractTwitterCards(html: string): Record<string, string> {
 
 /** Every distinct href of `<link rel="…">` tags with this rel, in document order. */
 function extractLinks(html: string, rel: string): string[] {
-  const re = new RegExp(
-    `<link[^>]+rel=['"]${escapeRegex(rel)}['"][^>]+href=['"]([^'"]+)['"]/?>`,
-    'gi',
-  );
-  const out: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(html)) !== null) {
-    if (match[1] && !out.includes(match[1])) out.push(match[1]);
-  }
-  return out;
+  const hrefs = extractTags(html, 'link')
+    .filter((attrs) => hasRel(attrs, rel))
+    .map((attrs) => attrs.get('href') ?? '')
+    .filter(Boolean);
+  return [...new Set(hrefs)];
 }
 
 function extractAttributes(html: string, pattern: RegExp): string[] {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { parseArgs, printHelp, printVersion, commandHelp, validateCommandFlags, exitCodeFor, EXIT_USAGE } from './cli.js';
+import { parseArgs, printHelp, printVersion, commandHelp, validateCommandFlags, validateInfoFlags, exitCodeFor, EXIT_USAGE } from './cli.js';
 import { loadConfig, requireConfigFile } from './config.js';
 import { configAdoptionNote } from './config.js';
 import { loadFleetFile, adoptFleetPages } from './fleet-config.js';
@@ -20,6 +20,7 @@ import { SELECTABLE_SCANNERS } from './scanners/index.js';
 
 async function main(): Promise<void> {
   const { command, domains, flags } = parseArgs(process.argv);
+  validateInfoFlags(command, flags);
   validateCommandFlags(command, flags, { positionals: domains, scanners: SELECTABLE_SCANNERS });
   if (flags.config !== undefined) requireConfigFile(flags.config);
   if (flags.fleet !== undefined) requireFleetFile(flags.fleet);

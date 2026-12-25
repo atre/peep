@@ -73,6 +73,8 @@ export async function cmdClassify(
     adNetworks: r.content?.adNetworks ?? [],
     cluster: getCluster(r.domain, config.fleet.clusters),
     ...(aliasOf.has(r.domain) ? { aliasOf: aliasOf.get(r.domain) } : {}),
+    // Without clusters no row is judged: say so, or `-j` reads as "checked, no violation".
+    ...(clustersConfigured ? {} : { violationCheckRun: false }),
   }));
 
   if (outFile) {

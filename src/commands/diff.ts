@@ -64,6 +64,10 @@ const DNS_TOKEN_FIELDS: Array<[string, string]> = [
   ['microsoftVerification', 'Microsoft 365'],
 ];
 
+/** SEO checks a page audit reads from the robots scan, and the ones it skips on a noindex page. */
+const ROBOTS_CHECKS = ['robots.txt', 'Sitemap'];
+const NOINDEX_SKIPPED = ['Meta Description', 'Canonical URL', 'Hreflang', 'Structured Data'];
+
 /** Running totals: comparisons made (`fields`), set members that appeared or
  *  disappeared (`added` / `removed`, for the summary), and the groups compared. */
 interface DiffStats { fields: number; added: number; removed: number; groups: Set<Group> }
@@ -93,15 +97,20 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
   const mapA = new Map(scansA.map((s) => [s.domain, s]));
   const mapB = new Map(scansB.map((s) => [s.domain, s]));
 
+  // An input with no scan results at all (a `correlate -j` file) looked at no
+  // site: every domain of the other file would read as new or removed.
+  const unscanned = (a.scans === undefined) === (b.scans === undefined) ? null : a.scans === undefined ? 'first' : 'second';
+  if (unscanned) notCompared.push(`scans (absent in the ${unscanned} file)`);
+
   // New domains
-  for (const d of domainsB) {
+  for (const d of unscanned ? [] : domainsB) {
     if (!domainsA.has(d)) {
       changes.push({ type: 'new_domain', domain: d, detail: `New domain: ${d}` });
     }
   }
 
   // Removed domains
-  for (const d of domainsA) {
+  for (const d of unscanned ? [] : domainsA) {
     if (!domainsB.has(d)) {
       changes.push({ type: 'removed_domain', domain: d, detail: `Removed domain: ${d}` });
     }
@@ -187,15 +196,15 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
       ids('Umami', 'umami', namesOf('websiteId'));
     }
     // Verification tokens (google-site-verification and the like): an account
-    // link. Read from both places a scan stores them; each source counts only
-    // when both snapshots carry its section.
+    // link. They come from DNS TXT records, so both snapshots must have scanned
+    // `dns`; the `DNS:*` copies in `analytics.other` count only when both
+    // snapshots also carry analytics.
     run('verification tokens', () => {
-      const useDns = Boolean(A.dns && B.dns);
+      if (!A.dns || !B.dns) return;
       const useAnalytics = Boolean(A.analytics && B.analytics);
-      if (!useDns && !useAnalytics) return;
       diffSet(stats, changes, domain, 'verification tokens', 'opsec_change', 'verification token',
-        tokenSet(useDns ? A.dns : undefined, useAnalytics ? A.analytics : undefined),
-        tokenSet(useDns ? B.dns : undefined, useAnalytics ? B.analytics : undefined));
+        tokenSet(A.dns, useAnalytics ? A.analytics : undefined),
+        tokenSet(B.dns, useAnalytics ? B.analytics : undefined));
     });
     // Email posture: an SPF/DMARC record that vanished (or appeared) between snapshots
     const badAuth = (['spf', 'dmarc'] as const).find((k) => [sa.dns, sb.dns].some((d) => {
@@ -208,10 +217,47 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
     // Score drift (security headers, SEO) — the deploy-to-deploy regressions a
     // baseline exists to catch. Volatile fields (timestamps, timing, asset
     // hashes of per-build chunks) are deliberately never compared.
-    run('security.score', () => diffScore(stats, changes, domain, 'security score', num(A.security?.score), num(B.security?.score)));
-    run('seo.score', () => diffScore(stats, changes, domain, 'SEO score', num(A.seo?.score), num(B.seo?.score)));
-    run('seo.checks', () => diffFailingChecks(stats, changes, domain, '', 'SEO', checkList(A.seo?.checks), checkList(B.seo?.checks)));
-    run('security.headers', () => diffFailingChecks(stats, changes, domain, '', 'security', checkList(A.security?.headers), checkList(B.security?.headers)));
+    // A score over a different set of checks is not a regression or an
+    // improvement, and a check the newer snapshot did not evaluate is not fixed.
+    const partialScores: Array<[string, 'first' | 'second']> = [];
+    run('security.score', () => {
+      const x = num(A.security?.score);
+      const y = num(B.security?.score);
+      if (x == null || y == null) return;
+      // security.txt is scored only when its fetch got an answer.
+      const rowA = rowNames(A.security?.headers).includes('security.txt');
+      const rowB = rowNames(B.security?.headers).includes('security.txt');
+      if (rowA !== rowB) partialScores.push(['security score', rowA ? 'second' : 'first']);
+      else diffScore(stats, changes, domain, 'security score', x, y);
+    });
+    run('seo.score', () => {
+      const x = num(A.seo?.score);
+      const y = num(B.seo?.score);
+      if (x == null || y == null) return;
+      const side = partialSeo(A.seo!, B.seo!);
+      if (side) partialScores.push(['SEO score', side]);
+      else diffScore(stats, changes, domain, 'SEO score', x, y);
+    });
+    const unevaluated: string[] = [];
+    run('seo.checks', () => {
+      const names = diffFailingChecks(stats, changes, domain, '', 'SEO', checkList(A.seo?.checks), checkList(B.seo?.checks));
+      if (names.length > 0) unevaluated.push(`SEO checks ${names.join(', ')}`);
+    });
+    run('security.headers', () => {
+      const checksB = checkList(B.security?.headers);
+      // Rows the security scanner writes only when it has something to report:
+      // absence means fixed, provided the snapshot had what the row is read from.
+      const noCsp = checksB?.some((ch) => ch.name === 'Content-Security-Policy' && ch.rating === 'missing');
+      const clean: Record<string, boolean> = {
+        'Access-Control-Allow-Origin': true,
+        'HTML comments': Boolean(B.html),
+        'CSP script allowlist': Boolean(B.html) && !noCsp,
+      };
+      const names = diffFailingChecks(stats, changes, domain, '', 'security', checkList(A.security?.headers), checksB, 'score_change', (name) => clean[name] === true);
+      if (names.length > 0) unevaluated.push(`security checks ${names.join(', ')}`);
+    });
+    if (unevaluated.length > 0) notCompared.push(`${domain}: ${unevaluated.join('; ')} (not evaluated in the second file)`);
+    for (const [label, side] of partialScores) notCompared.push(`${domain}: ${label} (fewer checks evaluated in the ${side} file)`);
 
     // Root page title — only when both snapshots scanned the page (a missing
     // html section means "not scanned", not "title removed").
@@ -341,8 +387,17 @@ export function buildDiff(a: DiffInput, b: DiffInput, fileA: string, fileB: stri
             const ta = scalar(pa.title) ?? null;
             const tb = scalar(pb.title) ?? null;
             if (ta !== tb) changes.push({ type: 'page_change', domain, detail: `${where}: title ${ta == null ? '(none)' : `"${ta}"`} → ${tb == null ? '(none)' : `"${tb}"`}` });
-            diffScore(stats, changes, domain, `${route} SEO score`, num(pa.seoScore), num(pb.seoScore), 'page_change');
-            diffFailingChecks(stats, changes, domain, route, 'SEO', checkList(pa.seoIssues), checkList(pb.seoIssues), 'page_change');
+            // `seoIssues` lists failing checks only, so what the newer audit did
+            // not evaluate has to be worked out: nothing on a page that was not
+            // audited, not the noindex-skipped checks, not the robots.txt ones
+            // without a robots scan.
+            const lostRobots = Boolean(A.robots) && !B.robots;
+            if (Boolean(A.robots) === Boolean(B.robots)) diffScore(stats, changes, domain, `${route} SEO score`, num(pa.seoScore), num(pb.seoScore), 'page_change');
+            const evaluated = (name: string): boolean => pb.seoScore !== null
+              && !(pb.isNoindex && !pa.isNoindex && NOINDEX_SKIPPED.includes(name))
+              && !(lostRobots && ROBOTS_CHECKS.includes(name));
+            const names = diffFailingChecks(stats, changes, domain, route, 'SEO', checkList(pa.seoIssues), checkList(pb.seoIssues), 'page_change', evaluated);
+            if (names.length > 0) notCompared.push(`${where}: SEO checks ${names.join(', ')} (not evaluated in the second file)`);
             diffSet(stats, changes, where, 'routes', 'page_change', 'form endpoint', strList(pa.formEndpoints), strList(pb.formEndpoints), domain);
           });
         }
@@ -622,6 +677,17 @@ function checkList(v: unknown): Array<{ name: string; rating: string; detail: st
   });
 }
 
+/** Names in a check list (rows or plain strings), for deciding whether two
+ *  scores are comparable. A wrong shape gives no names: the check comparison
+ *  itself is what reports it. */
+function rowNames(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((item) => {
+    const name = typeof item === 'string' ? item : section(item)?.name;
+    return typeof name === 'string' ? [name] : [];
+  });
+}
+
 /** `pageAudits` keyed by route. Throws when it is not a list of records with a `route`. */
 function pageMap(v: unknown): Map<string, Record<string, unknown>> {
   if (!Array.isArray(v)) throw new TypeError('unexpected shape');
@@ -768,7 +834,9 @@ function diffScore(
  * Compare the set of non-good checks by name (`kind` is `SEO` or `security`).
  * Only the failing set is compared (not detail text) so a title that changed
  * wording but stayed "good" doesn't register — while "Open Graph: good →
- * warning" does.
+ * warning" does. A failing check counts as fixed only when `fixedIfAbsent`
+ * says so or the second list rates it `good`; the names that fail that test are
+ * returned as not evaluated. A check only the second list has is reported.
  */
 function diffFailingChecks(
   stats: DiffStats,
@@ -779,8 +847,9 @@ function diffFailingChecks(
   checksA: Array<{ name: string; rating: string; detail: string }> | undefined,
   checksB: Array<{ name: string; rating: string; detail: string }> | undefined,
   type: DiffEntry['type'] = 'score_change',
-): void {
-  if (!checksA || !checksB) return;
+  fixedIfAbsent: (name: string) => boolean = () => false,
+): string[] {
+  if (!checksA || !checksB) return [];
   stats.fields += checksB.length;
   stats.groups.add(type === 'page_change' ? 'routes' : kind === 'SEO' ? 'SEO checks' : 'security checks');
   const failA = new Map(checksA.filter((ch) => ch.rating !== 'good').map((ch) => [ch.name, ch]));
@@ -789,9 +858,31 @@ function diffFailingChecks(
   for (const [name, ch] of failB) {
     if (!failA.has(name)) changes.push({ type, domain, detail: `${where}: ${kind} check now failing — ${name}: ${ch.detail}` });
   }
+  const notEvaluated: string[] = [];
+  const inB = new Set(checksB.map((ch) => ch.name));
   for (const name of failA.keys()) {
-    if (!failB.has(name)) changes.push({ type, domain, detail: `${where}: ${kind} check fixed — ${name}` });
+    if (failB.has(name)) continue;
+    if (inB.has(name) || fixedIfAbsent(name)) changes.push({ type, domain, detail: `${where}: ${kind} check fixed — ${name}` });
+    else notEvaluated.push(name);
   }
+  return notEvaluated;
+}
+
+/** Which snapshot's SEO score covers fewer checks than a full run, when the two
+ *  did not consider the same ones; null when the scores are comparable. A check
+ *  skipped on purpose (noindex, legal page) counts as considered. */
+function partialSeo(a: Record<string, unknown>, b: Record<string, unknown>): 'first' | 'second' | null {
+  const considered = (seo: Record<string, unknown>): Set<string> =>
+    new Set([...rowNames(seo.checks), ...rowNames(seo.skipped)]);
+  const x = considered(a);
+  const y = considered(b);
+  if (x.size === y.size && [...x].every((name) => y.has(name))) return null;
+  const partial = (seo: Record<string, unknown>): boolean => {
+    const total = num(seo.total);
+    const evaluated = num(seo.evaluated);
+    return total != null && evaluated != null && evaluated + rowNames(seo.skipped).length < total;
+  };
+  return partial(b) ? 'second' : partial(a) ? 'first' : null;
 }
 
 /** SPF/DMARC drift between two dns results — only when both snapshots carry the fields. */

@@ -1,16 +1,40 @@
 import { cmdFleet } from './fleet.js';
 import { computeCorrelation, type CorrelationOptions } from '../correlation/matrix.js';
-import { existsSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { buildReport, correlationVerdict, formatReportText, formatReportJson } from '../correlation/scoring.js';
 import type { PeepConfig, OutputFormat, ScanResult } from '../types.js';
 import { c, resolveScanningConfig, writeOutputFile } from '../utils.js';
 import { UsageError } from '../cli.js';
 
-/** `--out` must point into an existing directory. Checked before the scan, so a mistyped path does not cost a full fleet scan. */
+/** `--out` must be a file that can be written: not a directory, not read-only, and — when it
+ *  does not exist yet — inside an existing writable directory. Checked before the scan, so a
+ *  mistyped path does not cost a full fleet scan. An existing writable file in a read-only
+ *  directory passes (`/dev/null`): writing it creates nothing. */
 export function requireOutDir(outFile: string): void {
-  const dir = dirname(resolve(process.cwd(), outFile));
+  let path = resolve(process.cwd(), outFile);
+  // A dangling link is written through: judge the path it points at. Bounded against link loops.
+  for (let hops = 0; hops < 8 && !existsSync(path) && isSymlink(path); hops++) {
+    path = resolve(dirname(path), readlinkSync(path));
+  }
+  const dir = dirname(path);
+  if (existsSync(path)) {
+    if (statSync(path).isDirectory()) throw new UsageError(`--out: is a directory: ${path}`);
+    if (!isWritable(path, constants.W_OK)) throw new UsageError(`--out: file is not writable: ${path}`);
+    return;
+  }
   if (!existsSync(dir) || !statSync(dir).isDirectory()) throw new UsageError(`--out: no such directory: ${dir}`);
+  // `resolve` drops a trailing slash, which would write a file where a directory was named.
+  if (/[/\\]$/.test(outFile)) throw new UsageError(`--out: names a directory, not a file: ${outFile}`);
+  if (!isWritable(dir, constants.W_OK | constants.X_OK)) throw new UsageError(`--out: directory is not writable: ${dir}`);
+}
+
+function isSymlink(path: string): boolean {
+  try { return lstatSync(path).isSymbolicLink(); } catch { return false; }
+}
+
+function isWritable(path: string, mode: number): boolean {
+  try { accessSync(path, mode); return true; } catch { return false; }
 }
 
 /** Drop results whose final URL lands on another scanned host (e.g. www → apex): same site, not a pair. */

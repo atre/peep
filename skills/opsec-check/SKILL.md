@@ -48,7 +48,7 @@ peep diff audit-jan.json audit-feb.json   # what changed (footer: "compared: <gr
 
 `--fleet <path>` reads `domains`/`pages` from `fleet.yaml` (default `./fleet.yaml`) when no `.peeprc` fleet is configured; an explicit `.peeprc` domains list or `--pages` always wins. Pages taken from the file are announced on stderr (`Note: pages from ./fleet.yaml (N routes)`); `scan --only` without `html`/`seo` does not audit them. An explicit `--fleet` file must exist and name at least one domain (exit 64 otherwise). A run that picks up `./.peeprc`, `./.peeprc.json` or `~/.peeprc` prints `Note: config from <file>` on stderr — check that line when a cluster or threshold appears that the command did not name.
 
-A clean `fleet` run ends with `deploy gates: N site(s), all pass` on stderr; under `--only` it says which scanners ran instead of "all pass".
+A clean `fleet` run ends with `deploy gates: N site(s), all pass` on stderr; under `--only` it says which scanners ran instead of "all pass". `fleet` writes its whole text report to stderr (stdout is empty without `-j`) and exits 0 even when deploy gates fail — only `check` gates a deploy. `fleet`, `correlate` and `report` do one WHOIS lookup per domain: pass `--skip-whois` on repeat runs.
 
 A flag is accepted only by the commands that read it — `peep <command> --help` lists them; anything else exits 64 before a request is made.
 
@@ -62,7 +62,7 @@ Highest-risk linkage signals, roughly in order: shared GA4/GTM/AdSense/third-par
 
 ## JSON contract
 
-Every scan JSON carries `findings[]` in pulse's Finding shape (`scope: 'site'`, ids `sec:`/`seo:`/`email:`, severity `crit`/`warn`, each with a `hint` — the exact `peep scan <domain> --only ...` to re-run for detail, or for a `check:` finding the `peep check <domain> <gate flags>` that reproduces it) and `whois.expiresIn` (days) whenever whois ran. `peep check` skips whois unless `--only whois` is given — use `peep scan <domain> --only whois -j` for domain-expiry checks.
+Every scan JSON carries `findings[]` in pulse's Finding shape (`scope: 'site'`, ids `sec:`/`seo:`/`email:`, plus `scan:<domain>/<scanner>` for a scanner that failed and `check:` for a deploy-gate verdict, severity `crit`/`warn`, each with a `hint` — the exact `peep scan <domain> --only ...` to re-run for detail, or for a `check:` finding the `peep check <domain> <gate flags>` that reproduces it) and `whois.expiresIn` (days) whenever whois ran. `peep check` skips whois unless `--only whois` is given — use `peep scan <domain> --only whois -j` for domain-expiry checks.
 
 ## Workflow for a new site going live
 

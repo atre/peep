@@ -17,6 +17,7 @@ import type {
   HttpResult,
 } from '../types.js';
 import { hstsHopNote } from '../findings.js';
+import { requireOutDir } from './correlate.js';
 import {
   c,
   formatDuration,
@@ -127,14 +128,15 @@ export function imagesLine(assets: { imageCount: number; ogImages: string[]; inl
 }
 
 /** The Assets block's JS line. Only scripts with `.js` in their URL are hashed; when the
- *  page (html scanner) lists more scripts than that, say how many were left out. */
+ *  page lists more scripts than that, say how many were left out. */
 export function jsFilesLine(
-  assets: { jsHashes: Array<{ url: string }> },
+  assets: { jsHashes: Array<{ url: string }>; unnamedScriptCount?: number },
   html: { scriptSources: string[] } | null,
 ): string {
   const n = assets.jsHashes.length;
   const list = n > 0 ? ` — ${assets.jsHashes.map((h) => shortenUrl(h.url)).join(', ')}` : '';
-  const others = html ? html.scriptSources.length - n : 0;
+  // Without the html result (`--only assets`) the count the assets scanner took stands in.
+  const others = html ? html.scriptSources.length - n : assets.unnamedScriptCount ?? 0;
   const note = others > 0 ? `; ${others} more script(s) without a .js name are not hashed` : '';
   return `JS files: ${n}${list}${note}`;
 }
@@ -234,6 +236,8 @@ export async function cmdScan(
   const brief = flags.brief === true;
   const quiet = flags.quiet === true || brief; // --brief implies -q: no "Scanning... done" progress line
   const outFile = flags.out ? String(flags.out) : null;
+  // One file for all domains, written after the last one: refuse a bad path before the first.
+  if (outFile) requireOutDir(outFile);
 
   const results: ScanResult[] = [];
 

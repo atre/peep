@@ -111,6 +111,7 @@ async function resolvesLocally(host: string, client: DnsClient): Promise<boolean
 }
 
 /** Error text of the dns scanner when the name does not exist. */
+export const DNS_LOOKUP_FAILED_PREFIX = 'DNS lookup failed';
 export const DNS_NXDOMAIN_ERROR = 'name does not resolve (NXDOMAIN) — DNS records and email authentication were not evaluated';
 
 export async function scanDns(domain: string, dnsServer?: string, client: DnsClient = resolverFor(dnsServer)): Promise<DnsResult> {
@@ -236,6 +237,12 @@ export async function scanDns(domain: string, dnsServer?: string, client: DnsCli
     !(await resolvesLocally(domain, client))
   ) {
     throw new Error(DNS_NXDOMAIN_ERROR);
+  }
+  // Every query failed for a reason other than "no such name" / "no such record"
+  // (resolver unreachable, timeout, SERVFAIL): nothing was looked at, so no record is "missing".
+  const transport = baseFailures.filter((code) => code !== 'ENOTFOUND' && code !== 'ENODATA');
+  if (baseFailures.length === 6 && transport.length === 6 && isDnsName(domain)) {
+    throw new Error(`${DNS_LOOKUP_FAILED_PREFIX} (${[...new Set(transport.map((c) => c ?? 'no answer'))].join(', ')}) — DNS records and email authentication were not evaluated`);
   }
 
   if (org && !result.dmarc) {

@@ -29,20 +29,46 @@ export interface FlagContext {
 
 /** How a parsed flag key is shown back to the user. */
 function showFlag(key: string): string {
-  if (FLAG_ALIASES[key]) return FLAG_ALIASES[key];
+  if (Object.hasOwn(FLAG_ALIASES, key)) return FLAG_ALIASES[key];
+  if (key.startsWith('-')) return key; // a single-dash token, stored as typed
   return key.length === 1 ? `-${key}` : `--${key}`;
 }
 
 /** The commands that read a parsed flag key, or null for a flag peep does not know. */
 function flagCommands(key: string): readonly string[] | null {
-  return FLAG_COMMANDS[FLAG_ALIASES[key] ?? `--${key}`] ?? null;
+  const name = Object.hasOwn(FLAG_ALIASES, key) ? FLAG_ALIASES[key] : `--${key}`;
+  return Object.hasOwn(FLAG_COMMANDS, name) ? FLAG_COMMANDS[name] : null;
 }
 
 /** `--dns` takes what dns.Resolver.setServers takes: an IP, `ip:port` or `[ipv6]:port`. */
 function isDnsServer(value: string): boolean {
   if (isIP(value) !== 0) return true;
-  const m = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(value) ?? /^([^:]+):\d{1,5}$/.exec(value);
-  return m !== null && isIP(m[1]) !== 0;
+  const m = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(value) ?? /^([^:]+):(\d{1,5})$/.exec(value);
+  if (m === null || isIP(m[1]) === 0) return false;
+  return m[2] === undefined || (Number(m[2]) >= 1 && Number(m[2]) <= 65535);
+}
+
+/** Value flags that hold a comma-separated list. */
+const LIST_FLAGS = ['only', 'pages', 'require-seo', 'expect-hreflang', 'expect-noindex'];
+
+/** The message for a value flag given an empty value, or a list with no entries. */
+function emptyValueMessage(key: string): string {
+  // the wording of buildCheckGateOptions, which only sees the bare flag
+  return key === 'expect-noindex'
+    ? '--expect-noindex needs a route list, e.g. "/404*" — use --expect noindex for the whole site'
+    : `${showFlag(key)} needs a value`;
+}
+
+/**
+ * `help` and `version` run nothing, but a flag peep does not know is still a mistake in the
+ * invocation. Flags of other commands are let through there; `-h` is the usual spelling of help.
+ */
+export function validateInfoFlags(command: string, flags: Record<string, string | boolean>): void {
+  if (command !== 'help' && command !== 'version') return;
+  for (const key of Object.keys(flags)) {
+    if (key === 'help' || key === 'version' || key === 'h' || flagCommands(key)) continue;
+    throw new UsageError(`unknown flag: ${showFlag(key)} — "peep help" lists the flags`);
+  }
 }
 
 /**
@@ -62,7 +88,10 @@ export function validateCommandFlags(command: string, flags: Record<string, stri
     );
   }
   for (const key of Object.keys(flags)) {
-    if (key === 'help') continue;
+    if (key === 'help') {
+      if (flags.help !== true) throw new UsageError('--help takes no value');
+      continue;
+    }
     const commands = flagCommands(key);
     if (!commands) {
       throw new UsageError(`unknown flag: ${showFlag(key)} — "peep ${command} --help" lists the flags ${command} reads`);
@@ -75,9 +104,15 @@ export function validateCommandFlags(command: string, flags: Record<string, stri
     if (BOOLEAN_FLAGS.has(key) && flags[key] !== true) {
       throw new UsageError(`${showFlag(key)} takes no value`);
     }
-    // A bare --expect-noindex keeps the message of buildCheckGateOptions: it names the flag the user meant.
-    if (VALUE_FLAGS.has(key) && key !== 'expect-noindex' && (flags[key] === true || flags[key] === '')) {
-      throw new UsageError(`${showFlag(key)} needs a value`);
+    // A bare --expect-noindex is left to buildCheckGateOptions, which names the flag the user meant.
+    if (VALUE_FLAGS.has(key) && (flags[key] === '' || (flags[key] === true && key !== 'expect-noindex'))) {
+      throw new UsageError(emptyValueMessage(key));
+    }
+  }
+  for (const key of LIST_FLAGS) {
+    const value = flags[key];
+    if (typeof value === 'string' && value.split(',').every((entry) => entry.trim() === '')) {
+      throw new UsageError(emptyValueMessage(key));
     }
   }
   if (typeof flags.format === 'string' && flags.format !== 'text' && flags.format !== 'json') {
@@ -85,7 +120,6 @@ export function validateCommandFlags(command: string, flags: Record<string, stri
   }
   if (typeof flags.only === 'string') {
     const names = flags.only.split(',').map((n) => n.trim()).filter((n) => n !== '');
-    if (names.length === 0) throw new UsageError('--only needs a value');
     const unknown = ctx.scanners ? names.filter((n) => !ctx.scanners!.includes(n)) : [];
     if (unknown.length > 0) {
       throw new UsageError(`unknown scanner(s) in --only: ${unknown.join(', ')} (known: ${ctx.scanners!.join(', ')})`);
@@ -94,6 +128,13 @@ export function validateCommandFlags(command: string, flags: Record<string, stri
   }
   if (typeof flags.dns === 'string' && !isDnsServer(flags.dns)) {
     throw new UsageError(`invalid --dns: ${flags.dns} — expected an IP address, e.g. 1.1.1.1`);
+  }
+  // Plain digits only: Number() also reads "1e2", "0x10", "50.5" and " 90".
+  for (const key of ['min-score', 'min-seo']) {
+    const value = flags[key];
+    if (typeof value === 'string' && !(/^\d+$/.test(value) && Number(value) <= 100)) {
+      throw new UsageError(`invalid --${key}: ${value} — expected a whole number from 0 to 100`);
+    }
   }
   if (typeof flags.expect === 'string' && flags.expect.toLowerCase() !== 'noindex') {
     throw new UsageError(`unknown --expect value: ${flags.expect} (only "noindex" is supported)`);
@@ -147,7 +188,7 @@ const BOOLEAN_FLAGS = new Set([
 ]);
 
 /** Short flags that never take a value (mirrors BOOLEAN_FLAGS after shortMap expansion). */
-const BOOLEAN_SHORT = new Set(['j', 'q', 'v']);
+const BOOLEAN_SHORT = new Set(['j', 'q', 'v', 'h']);
 
 /** Long flags that take a value: the next token is the value, whatever it looks like (an empty string, a negative number, a command name). */
 const VALUE_FLAGS = new Set([
@@ -166,30 +207,36 @@ export function parseArgs(argv: string[]): CliArgs {
     first === '--version' || first === '-v' ? 'version'
     : first && !first.startsWith('-') ? first
     : 'help';
+  // args[0] is used up when it names the command; any other leading flag is parsed like the rest
+  const namesCommand = first !== undefined && (!first.startsWith('-') || ['--version', '-v', '--help', '-h'].includes(first));
   const domains: string[] = [];
   const flags: Record<string, string | boolean> = {};
+  // defineProperty: a plain `flags['__proto__'] = x` adds no key, so the flag would go unseen
+  const setFlag = (key: string, value: string | boolean): void => {
+    Object.defineProperty(flags, key, { value, enumerable: true, writable: true, configurable: true });
+  };
 
-  let i = 1;
+  let i = namesCommand ? 1 : 0;
   while (i < args.length) {
     const arg = args[i];
     if (arg.startsWith('--')) {
       const key = arg.slice(2);
       const eqIdx = key.indexOf('=');
       if (eqIdx !== -1) {
-        flags[key.slice(0, eqIdx)] = key.slice(eqIdx + 1);
+        setFlag(key.slice(0, eqIdx), key.slice(eqIdx + 1));
       } else if (BOOLEAN_FLAGS.has(key)) {
         // Never consumes the next token, so a following domain stays a domain
-        flags[key] = true;
+        setFlag(key, true);
       } else if (i + 1 < args.length && (!args[i + 1].startsWith('-') || /^-\d/.test(args[i + 1]))) {
         const next = args[i + 1];
         if (VALUE_FLAGS.has(key) || (next && !COMMANDS.includes(next as any))) {
-          flags[key] = next;
+          setFlag(key, next);
           i++;
         } else {
-          flags[key] = true;
+          setFlag(key, true);
         }
       } else {
-        flags[key] = true;
+        setFlag(key, true);
       }
     } else if (arg.startsWith('-') && arg.length === 2) {
       // Short flags
@@ -200,19 +247,23 @@ export function parseArgs(argv: string[]): CliArgs {
         j: 'json',
         q: 'quiet',
         v: 'verbose',
+        h: 'help',
       };
       const key = shortMap[arg[1]] ?? arg[1];
       if (key === 'json') {
         flags.format = 'json';
       } else if (BOOLEAN_SHORT.has(arg[1])) {
         // -q/-v are boolean: never swallow the following domain
-        flags[key] = true;
+        setFlag(key, true);
       } else if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
-        flags[key] = args[i + 1];
+        setFlag(key, args[i + 1]);
         i++;
       } else {
-        flags[key] = true;
+        setFlag(key, true);
       }
+    } else if (arg.startsWith('-')) {
+      // `-min-seo`, `-xx`, a lone `-`: no flag and no domain. Kept as typed, so it is refused by name.
+      setFlag(arg, true);
     } else {
       // Positional — treat as domain
       domains.push(arg);

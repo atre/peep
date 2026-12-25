@@ -178,6 +178,8 @@ export interface AssetResult {
    *  file content (content hashing off, or the fetch failed). Absent = content hash. */
   cssHashes: Array<{ url: string; hash: string; hashOf?: 'url' }>;
   jsHashes: Array<{ url: string; hash: string; hashOf?: 'url' }>;
+  /** `<script src>` entries without `.js` in the URL: listed by the page, not hashed. */
+  unnamedScriptCount?: number;
   fontFamilies: string[];
   fontSources: string[];
   imageCount: number;
